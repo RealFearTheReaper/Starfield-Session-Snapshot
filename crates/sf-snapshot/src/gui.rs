@@ -1,8 +1,8 @@
 use crate::autostart::set_autostart;
 use crate::tray::{TrayAction, TrayController};
 use crate::watcher::{
-    normalize_process_target, trigger_manual_collection, CollectPopupState, SharedWatcherState,
-    WatcherStatus,
+    normalize_process_target, read_session_telemetry, trigger_manual_collection, CollectPopupState,
+    SessionTelemetryMeta, SharedWatcherState, WatcherStatus,
 };
 use eframe::egui;
 use sf_snapshot_core::bundle::{
@@ -13,6 +13,7 @@ use sf_snapshot_core::config::{AppConfig, ModManagerKind};
 use sf_snapshot_core::discovery::{discover_environment, DiscoveredEnvironment};
 use sf_snapshot_core::media::attach_media_file;
 use sf_snapshot_core::retention::{apply_retention, list_sessions, SessionRecord};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,11 +53,17 @@ const ACCENT_GREEN: egui::Color32 = egui::Color32::from_rgb(94, 222, 138);
 const ACCENT_GREEN_BG: egui::Color32 = egui::Color32::from_rgb(18, 52, 38);
 const ACCENT_GREEN_BORDER: egui::Color32 = egui::Color32::from_rgb(44, 128, 82);
 
+const ACCENT_TEAL: egui::Color32 = egui::Color32::from_rgb(78, 214, 198);
+const ACCENT_TEAL_BG: egui::Color32 = egui::Color32::from_rgb(18, 52, 56);
+const ACCENT_TEAL_BORDER: egui::Color32 = egui::Color32::from_rgb(44, 128, 126);
+
 const ACCENT_RED: egui::Color32 = egui::Color32::from_rgb(255, 124, 128);
 const DANGER_BG: egui::Color32 = egui::Color32::from_rgb(132, 34, 42);
 const DANGER_BORDER: egui::Color32 = egui::Color32::from_rgb(220, 86, 94);
 const DANGER_SUBTLE_BG: egui::Color32 = egui::Color32::from_rgb(54, 24, 32);
 const DANGER_SUBTLE_BORDER: egui::Color32 = egui::Color32::from_rgb(136, 56, 66);
+
+const WIDE_BREAKPOINT: f32 = 1060.0;
 
 #[cfg(windows)]
 fn bring_window_to_front_native() {
@@ -363,7 +370,11 @@ fn modal_header(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>, danger: 
 }
 
 fn format_size_mb(bytes: u64) -> String {
-    format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 fn drag_value_fixed<Num: egui::emath::Numeric>(
@@ -377,7 +388,59 @@ fn drag_value_fixed<Num: egui::emath::Numeric>(
     if !suffix.is_empty() {
         dv = dv.suffix(suffix);
     }
-    ui.add_sized([92.0, 24.0], dv).on_hover_text(tip).changed()
+    ui.scope(|ui| {
+        ui.style_mut().override_font_id = Some(egui::FontId::monospace(12.5));
+        ui.add_sized([92.0, 24.0], dv).on_hover_text(tip).changed()
+    })
+    .inner
+}
+
+fn recessed_list_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .fill(BG_INPUT)
+        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn two_col_layout<S>(
+    ui: &mut egui::Ui,
+    left_fraction: f32,
+    gap: f32,
+    state: &mut S,
+    add_left: impl FnOnce(&mut egui::Ui, &mut S),
+    add_right: impl FnOnce(&mut egui::Ui, &mut S),
+) {
+    let total_w = ui.available_width();
+    let left_w = ((total_w - gap) * left_fraction).floor().max(260.0);
+    let right_w = (total_w - gap - left_w).max(260.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.allocate_ui_with_layout(
+            egui::vec2(left_w, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_width(left_w);
+                ui.set_min_width(left_w);
+                ui.set_max_width(left_w);
+                add_left(ui, state);
+            },
+        );
+        ui.allocate_ui_with_layout(
+            egui::vec2(right_w, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_width(right_w);
+                ui.set_min_width(right_w);
+                ui.set_max_width(right_w);
+                add_right(ui, state);
+            },
+        );
+    });
 }
 
 fn middle_truncate(s: &str, max_chars: usize) -> String {
@@ -434,6 +497,8 @@ pub struct SnapshotApp {
     tab: Tab,
     discovered: DiscoveredEnvironment,
     sessions: Vec<SessionRecord>,
+    session_telemetry: HashMap<String, SessionTelemetryMeta>,
+    selected_session_id: Option<String>,
     session_filter: String,
     zip_scrub_usernames: bool,
     new_watched_proc: String,
@@ -549,6 +614,8 @@ impl SnapshotApp {
             tab: Tab::Sessions,
             discovered,
             sessions: Vec::new(),
+            session_telemetry: HashMap::new(),
+            selected_session_id: None,
             session_filter: String::new(),
             zip_scrub_usernames,
             new_watched_proc: String::new(),
@@ -621,8 +688,40 @@ impl SnapshotApp {
         let out = self.output_root();
         let state = CollectorState::load(&out);
         self.sessions = list_sessions(&out, &state.pinned_sessions);
+        let mut telemetry = HashMap::new();
+        for rec in &self.sessions {
+            if !rec.archived {
+                telemetry.insert(rec.session_id.clone(), read_session_telemetry(&rec.path));
+            }
+        }
+        self.session_telemetry = telemetry;
+        if let Some(ref sel) = self.selected_session_id {
+            if !self.sessions.iter().any(|s| &s.session_id == sel) {
+                self.selected_session_id = self.sessions.first().map(|s| s.session_id.clone());
+            }
+        } else {
+            self.selected_session_id = self.sessions.first().map(|s| s.session_id.clone());
+        }
         let mut st = self.shared.lock().unwrap();
         st.sessions_dirty = false;
+    }
+
+    fn filtered_session_indices(&self) -> Vec<usize> {
+        let filter_low = self.session_filter.trim().to_ascii_lowercase();
+        self.sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, rec)| {
+                if filter_low.is_empty() {
+                    return Some(idx);
+                }
+                let id_match = rec.session_id.to_ascii_lowercase().contains(&filter_low);
+                let crash_match = filter_low == "crash" && rec.crash_count > 0;
+                let pin_match = filter_low == "pinned" && rec.pinned;
+                let zip_match = filter_low == "zip" && rec.archived;
+                (id_match || crash_match || pin_match || zip_match).then_some(idx)
+            })
+            .collect()
     }
 
     fn save_config(&mut self) {
@@ -723,6 +822,11 @@ impl SnapshotApp {
                 st.collect_popup = CollectPopupState::Hidden;
                 return;
             }
+            drop(st);
+            if self.tab == Tab::Sessions && !self.session_filter.is_empty() {
+                self.session_filter.clear();
+                return;
+            }
         }
 
         if modal_open || ctx.wants_keyboard_input() {
@@ -740,6 +844,9 @@ impl SnapshotApp {
             bundle,
             open_dir,
             pause,
+            arrow_up,
+            arrow_down,
+            enter_key,
         ) = ctx.input(|i| {
             let cmd = i.modifiers.command;
             let shift = i.modifiers.shift;
@@ -754,6 +861,9 @@ impl SnapshotApp {
                 cmd && i.key_pressed(egui::Key::E),
                 cmd && i.key_pressed(egui::Key::O),
                 cmd && i.key_pressed(egui::Key::P),
+                !cmd && !shift && i.key_pressed(egui::Key::ArrowUp),
+                !cmd && !shift && i.key_pressed(egui::Key::ArrowDown),
+                !cmd && !shift && i.key_pressed(egui::Key::Enter),
             )
         });
 
@@ -765,7 +875,7 @@ impl SnapshotApp {
             self.tab = Tab::Media;
         } else if ctrl_4 {
             self.tab = Tab::Retention;
-        } else if focus_filter && self.tab == Tab::Sessions {
+        } else if focus_filter && self.tab == Tab::Sessions && !self.sessions.is_empty() {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("sessions_filter_input")));
         } else if refresh {
             self.refresh_sessions();
@@ -778,117 +888,47 @@ impl SnapshotApp {
             self.open_snapshots_folder();
         } else if pause {
             self.toggle_pause();
+        } else if self.tab == Tab::Sessions && (arrow_up || arrow_down || enter_key) {
+            let visible = self.filtered_session_indices();
+            if !visible.is_empty() {
+                let cur_pos = self
+                    .selected_session_id
+                    .as_deref()
+                    .and_then(|sel| {
+                        visible
+                            .iter()
+                            .position(|&idx| self.sessions[idx].session_id == sel)
+                    })
+                    .unwrap_or(0);
+                if arrow_up {
+                    let next = cur_pos.saturating_sub(1);
+                    self.selected_session_id = Some(self.sessions[visible[next]].session_id.clone());
+                } else if arrow_down {
+                    let next = (cur_pos + 1).min(visible.len() - 1);
+                    self.selected_session_id = Some(self.sessions[visible[next]].session_id.clone());
+                } else if enter_key {
+                    let rec = &self.sessions[visible[cur_pos]];
+                    let out = self.output_root();
+                    let target = if rec.archived {
+                        rec.path.parent().unwrap_or(&out)
+                    } else {
+                        &rec.path
+                    };
+                    let _ = open::that(target);
+                }
+            }
         }
     }
 
     fn ui_sessions_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.session_filter)
-                    .id(egui::Id::new("sessions_filter_input"))
-                    .hint_text("Filter sessions… (Ctrl+F)")
-                    .desired_width(170.0),
-            )
-            .on_hover_text("Filter by session ID, or click a quick filter: 'pinned', 'crash', or 'zip'.");
-
-            if !self.session_filter.is_empty()
-                && ui
-                    .add_sized([24.0, 24.0], egui::Button::new("×"))
-                    .on_hover_text("Clear session filter")
-                    .clicked()
-            {
-                self.session_filter.clear();
-            }
-
-            let filter_norm = self.session_filter.trim().to_ascii_lowercase();
-            let chips = [
-                ("All", "", "Show all captured sessions"),
-                ("Pinned", "pinned", "Show only pinned sessions"),
-                ("Crashes", "crash", "Show sessions with captured crash logs"),
-                ("ZIP", "zip", "Show archived .zip sessions"),
-            ];
-            for (label, query, tip) in chips {
-                let selected = if query.is_empty() {
-                    filter_norm.is_empty()
-                } else {
-                    filter_norm == query
-                };
-                if ui
-                    .selectable_label(selected, label)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    if selected && !query.is_empty() {
-                        self.session_filter.clear();
-                    } else {
-                        self.session_filter = query.to_string();
-                    }
-                }
-            }
-
-            ui.separator();
-
-            if ui
-                .button("Refresh")
-                .on_hover_text("Rescan the Snapshots Output folder for new or archived sessions (Ctrl+R / F5)")
-                .clicked()
-            {
-                self.refresh_sessions();
-                self.status_toast = format!("Refreshed {} session(s).", self.sessions.len());
-            }
-
-            let scrub_resp = ui
-                .checkbox(&mut self.zip_scrub_usernames, "Scrub ZIP paths")
-                .on_hover_text(
-                    "Default privacy setting when exporting a shareable .zip bundle. Replaces your local OS username in file paths with <USER> (Recommended).",
-                );
-            if scrub_resp.changed() {
-                {
-                    let mut st = self.shared.lock().unwrap();
-                    st.config.export.zip_scrub_usernames_default = self.zip_scrub_usernames;
-                }
-                self.save_config();
-            }
-        });
-
-        if !self.sessions.is_empty() {
-            let total = self.sessions.len();
-            let active = self.sessions.iter().filter(|s| !s.archived).count();
-            let archived = total - active;
-            let pinned = self.sessions.iter().filter(|s| s.pinned).count();
-            let total_bytes: u64 = self.sessions.iter().map(|s| s.bytes).sum();
-            ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new(format!(
-                    "{total} sessions · {active} active · {archived} archived · {pinned} pinned · {:.1} MB total",
-                    total_bytes as f64 / (1024.0 * 1024.0)
-                ))
-                .monospace()
-                .size(11.5)
-                .color(TEXT_MUTED),
-            );
-        }
-
-        if !self.zip_scrub_usernames {
-            ui.add_space(4.0);
-            callout_banner(
-                ui,
-                ACCENT_AMBER,
-                ACCENT_AMBER_BG,
-                ACCENT_AMBER_BORDER,
-                "WARNING",
-                "Username scrubbing is OFF for ZIP export. Exported logs and paths may expose your local OS username.",
-            );
-        }
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(4.0);
-
         if self.sessions.is_empty() {
             let out = self.output_root();
             let out_str = out.display().to_string();
             let collecting = self.is_collecting();
-            ui.add_space(34.0);
+            let full_papyrus = self.shared.lock().unwrap().config.capture_full_papyrus_log;
+            let mm_label = self.discovered.detected_mod_manager.label();
+
+            ui.add_space(28.0);
             ui.vertical_centered(|ui| {
                 egui::Frame::NONE
                     .fill(BG_PANEL)
@@ -896,7 +936,7 @@ impl SnapshotApp {
                     .corner_radius(egui::CornerRadius::same(10))
                     .inner_margin(egui::Margin::same(24))
                     .show(ui, |ui| {
-                        ui.set_max_width(480.0);
+                        ui.set_max_width(560.0);
                         ui.horizontal(|ui| {
                             let badge_w = 132.0_f32;
                             let pad = ((ui.available_width() - badge_w) * 0.5_f32).max(0.0);
@@ -924,30 +964,41 @@ impl SnapshotApp {
                             .color(TEXT_SECONDARY),
                         );
                         ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}  ·  Papyrus.0.log: {}  ·  .jsonl: Intact",
+                                mm_label,
+                                if full_papyrus { "Full" } else { "Digest" }
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                        );
+                        ui.add_space(8.0);
                         egui::Frame::NONE
                             .fill(BG_INPUT)
                             .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
                             .corner_radius(egui::CornerRadius::same(5))
-                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
                             .show(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "Output: {}",
-                                        middle_truncate(&out_str, 52)
+                                        middle_truncate(&out_str, 60)
                                     ))
                                     .monospace()
                                     .size(11.5)
-                                    .color(TEXT_MUTED),
+                                    .color(TEXT_SECONDARY),
                                 )
                                 .on_hover_text(&out_str);
                             });
                         ui.add_space(16.0);
-                        ui.allocate_ui(egui::vec2(344.0, 28.0), |ui| {
+                        ui.allocate_ui(egui::vec2(356.0, 28.0), |ui| {
                             ui.horizontal(|ui| {
                                 let collect_btn = ui
                                     .add_enabled_ui(!collecting, |ui| {
                                         ui.add_sized(
-                                            [172.0, 28.0],
+                                            [178.0, 28.0],
                                             egui::Button::new(
                                                 egui::RichText::new("Collect First Snapshot")
                                                     .strong()
@@ -967,7 +1018,7 @@ impl SnapshotApp {
                                 }
                                 if ui
                                     .add_sized(
-                                        [164.0, 28.0],
+                                        [168.0, 28.0],
                                         egui::Button::new("Review Setup & Paths"),
                                     )
                                     .on_hover_text(
@@ -984,240 +1035,853 @@ impl SnapshotApp {
             return;
         }
 
+        let wide_mode = ui.available_width() >= WIDE_BREAKPOINT;
+        let toolbar_split = ui.available_width() >= 760.0;
+        let mut do_refresh = false;
+        let mut scrub_changed = false;
+
+        let render_filter_controls = |ui: &mut egui::Ui, session_filter: &mut String| {
+            ui.add(
+                egui::TextEdit::singleline(session_filter)
+                    .id(egui::Id::new("sessions_filter_input"))
+                    .hint_text("Filter sessions… (Ctrl+F)")
+                    .desired_width(180.0),
+            )
+            .on_hover_text(
+                "Filter by session ID or quick tag ('pinned', 'crash', 'zip'). Press Esc to clear.",
+            );
+
+            if !session_filter.is_empty()
+                && ui
+                    .add_sized([24.0, 24.0], egui::Button::new("×"))
+                    .on_hover_text("Clear session filter (Esc)")
+                    .clicked()
+            {
+                session_filter.clear();
+            }
+
+            let filter_norm = session_filter.trim().to_ascii_lowercase();
+            let chips = [
+                ("All", "", "Show all captured sessions"),
+                ("Pinned", "pinned", "Show only pinned sessions"),
+                ("Crashes", "crash", "Show sessions with captured crash logs"),
+                ("ZIP", "zip", "Show archived .zip sessions"),
+            ];
+            for (label, query, tip) in chips {
+                let selected = if query.is_empty() {
+                    filter_norm.is_empty()
+                } else {
+                    filter_norm == query
+                };
+                if ui
+                    .selectable_label(selected, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    if selected && !query.is_empty() {
+                        session_filter.clear();
+                    } else {
+                        *session_filter = query.to_string();
+                    }
+                }
+            }
+        };
+
+        if toolbar_split {
+            hrow_rtl(ui, 26.0, |ui| {
+                if ui
+                    .checkbox(&mut self.zip_scrub_usernames, "Scrub ZIP paths")
+                    .on_hover_text(
+                        "Default privacy setting when exporting a shareable .zip bundle. Replaces your local OS username in file paths with <USER> (Recommended).",
+                    )
+                    .changed()
+                {
+                    scrub_changed = true;
+                }
+                if ui
+                    .button("Refresh")
+                    .on_hover_text("Rescan Snapshots folder for new or archived sessions (Ctrl+R / F5)")
+                    .clicked()
+                {
+                    do_refresh = true;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    render_filter_controls(ui, &mut self.session_filter);
+                });
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                render_filter_controls(ui, &mut self.session_filter);
+                ui.separator();
+                if ui
+                    .button("Refresh")
+                    .on_hover_text("Rescan Snapshots folder for new or archived sessions (Ctrl+R / F5)")
+                    .clicked()
+                {
+                    do_refresh = true;
+                }
+                if ui
+                    .checkbox(&mut self.zip_scrub_usernames, "Scrub ZIP paths")
+                    .on_hover_text(
+                        "Default privacy setting when exporting a shareable .zip bundle. Replaces your local OS username in file paths with <USER> (Recommended).",
+                    )
+                    .changed()
+                {
+                    scrub_changed = true;
+                }
+            });
+        }
+
+        if do_refresh {
+            self.refresh_sessions();
+            self.status_toast = format!("Refreshed {} session(s).", self.sessions.len());
+        }
+        if scrub_changed {
+            {
+                let mut st = self.shared.lock().unwrap();
+                st.config.export.zip_scrub_usernames_default = self.zip_scrub_usernames;
+            }
+            self.save_config();
+        }
+
+        let visible_indices = self.filtered_session_indices();
+        let total = self.sessions.len();
+        let active = self.sessions.iter().filter(|s| !s.archived).count();
+        let archived = total - active;
+        let pinned = self.sessions.iter().filter(|s| s.pinned).count();
+        let total_bytes: u64 = self.sessions.iter().map(|s| s.bytes).sum();
+        let summary_prefix = if visible_indices.len() < total {
+            format!("Showing {} of {total} sessions", visible_indices.len())
+        } else {
+            format!("{total} sessions")
+        };
+
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "{summary_prefix} · {active} active · {archived} archived · {pinned} pinned · {} total",
+                format_size_mb(total_bytes)
+            ))
+            .monospace()
+            .size(11.5)
+            .color(TEXT_MUTED),
+        );
+
+        if !self.zip_scrub_usernames {
+            ui.add_space(4.0);
+            callout_banner(
+                ui,
+                ACCENT_AMBER,
+                ACCENT_AMBER_BG,
+                ACCENT_AMBER_BORDER,
+                "WARNING",
+                "Username scrubbing is OFF for ZIP export. Exported logs and paths may expose your local OS username.",
+            );
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        // Keep selected session anchored to a visible record for the wide Inspector & keyboard nav
+        if !visible_indices.is_empty() {
+            let sel_valid = self.selected_session_id.as_deref().is_some_and(|sel| {
+                visible_indices
+                    .iter()
+                    .any(|&idx| self.sessions[idx].session_id == sel)
+            });
+            if !sel_valid {
+                self.selected_session_id =
+                    Some(self.sessions[visible_indices[0]].session_id.clone());
+            }
+        }
+
         let out = self.output_root();
-        let filter_low = self.session_filter.trim().to_ascii_lowercase();
+        let mut action_select: Option<String> = None;
         let mut action_pin: Option<(String, bool)> = None;
         let mut action_zip: Option<String> = None;
         let mut action_attach: Option<PathBuf> = None;
         let mut action_delete: Option<DeleteConfirmState> = None;
-        let mut matched_count = 0usize;
+        let mut clear_filter = false;
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for rec in &self.sessions {
-                if !filter_low.is_empty() {
-                    let id_match = rec.session_id.to_ascii_lowercase().contains(&filter_low);
-                    let crash_match = filter_low == "crash" && rec.crash_count > 0;
-                    let pin_match = filter_low == "pinned" && rec.pinned;
-                    let zip_match = filter_low == "zip" && rec.archived;
-                    if !(id_match || crash_match || pin_match || zip_match) {
-                        continue;
-                    }
-                }
-                matched_count += 1;
+        let render_session_list = |ui: &mut egui::Ui,
+                                   sessions: &[SessionRecord],
+                                   telemetry_map: &HashMap<String, SessionTelemetryMeta>,
+                                   visible: &[usize],
+                                   selected_id: Option<&str>,
+                                   show_selection: bool,
+                                   filter_text: &str,
+                                   out_dir: &PathBuf,
+                                   action_select: &mut Option<String>,
+                                   action_pin: &mut Option<(String, bool)>,
+                                   action_zip: &mut Option<String>,
+                                   action_attach: &mut Option<PathBuf>,
+                                   action_delete: &mut Option<DeleteConfirmState>,
+                                   clear_filter: &mut bool| {
+            egui::ScrollArea::vertical()
+                .id_salt("sessions_list_scroll")
+                .show(ui, |ui| {
+                    for &idx in visible {
+                        let rec = &sessions[idx];
+                        let is_selected =
+                            show_selection && selected_id == Some(rec.session_id.as_str());
+                        let telem = telemetry_map.get(&rec.session_id);
 
-                let card_resp = egui::Frame::NONE
-                    .fill(BG_PANEL)
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .corner_radius(egui::CornerRadius::same(7))
-                    .inner_margin(egui::Margin {
-                        left: 14,
-                        right: 12,
-                        top: 8,
-                        bottom: 8,
-                    })
-                    .show(ui, |ui| {
-                        // Row 1: Right-to-left size + pills first so session_id truncates cleanly with zero overlap
-                        hrow_rtl(ui, 22.0, |ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(76.0, 20.0),
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format_size_mb(rec.bytes))
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(TEXT_SECONDARY),
-                                    )
-                                    .on_hover_text(format!("{} bytes on disk", rec.bytes));
-                                },
-                            );
+                        let card_fill = if is_selected { BG_SURFACE } else { BG_PANEL };
+                        let card_border = if is_selected {
+                            ACCENT_CYAN_SUBTLE_BORDER
+                        } else {
+                            BORDER_SUBTLE
+                        };
 
-                            if rec.papyrus_errors > 0 {
-                                status_pill(
-                                    ui,
-                                    &format!("{} Papyrus", rec.papyrus_errors),
-                                    ACCENT_AMBER,
-                                    ACCENT_AMBER_BG,
-                                    ACCENT_AMBER_BORDER,
-                                )
-                                .on_hover_text(
-                                    "Deduplicated Papyrus script errors recorded in this session",
-                                );
-                            }
-                            if rec.crash_count > 0 {
-                                let label = if rec.crash_count == 1 {
-                                    "1 Crash".to_string()
-                                } else {
-                                    format!("{} Crashes", rec.crash_count)
-                                };
-                                status_pill(
-                                    ui,
-                                    &label,
-                                    ACCENT_RED,
-                                    DANGER_SUBTLE_BG,
-                                    DANGER_SUBTLE_BORDER,
-                                )
-                                .on_hover_text("Crash logs captured in this session");
-                            }
-                            if rec.pinned {
-                                status_pill(
-                                    ui,
-                                    "Pinned",
-                                    ACCENT_GOLD,
-                                    ACCENT_GOLD_BG,
-                                    ACCENT_GOLD_BORDER,
-                                )
-                                .on_hover_text(
-                                    "Protected from automatic archiving and retention cleanup",
-                                );
-                            }
-
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                if rec.archived {
-                                    status_pill(
-                                        ui,
-                                        "ZIP",
-                                        TEXT_MUTED,
-                                        BG_SURFACE,
-                                        BORDER_SUBTLE,
-                                    )
-                                    .on_hover_text(
-                                        "Archived compressed session stored in archive/*.zip",
+                        let card_resp = egui::Frame::NONE
+                            .fill(card_fill)
+                            .stroke(egui::Stroke::new(1.0_f32, card_border))
+                            .corner_radius(egui::CornerRadius::same(7))
+                            .inner_margin(egui::Margin {
+                                left: 14,
+                                right: 12,
+                                top: 8,
+                                bottom: 8,
+                            })
+                            .show(ui, |ui| {
+                                // Row 1: Right-to-left size + critical pills so session_id truncates cleanly with zero overlap
+                                hrow_rtl(ui, 22.0, |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(82.0, 20.0),
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format_size_mb(rec.bytes))
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(TEXT_SECONDARY),
+                                            )
+                                            .on_hover_text(format!("{} bytes on disk", rec.bytes));
+                                        },
                                     );
-                                } else {
-                                    status_pill(
+
+                                    if rec.papyrus_errors > 0 {
+                                        status_pill(
+                                            ui,
+                                            &format!("{} Papyrus", rec.papyrus_errors),
+                                            ACCENT_AMBER,
+                                            ACCENT_AMBER_BG,
+                                            ACCENT_AMBER_BORDER,
+                                        )
+                                        .on_hover_text(
+                                            "Deduplicated Papyrus script errors recorded in this session",
+                                        );
+                                    }
+                                    if rec.crash_count > 0 {
+                                        let label = if rec.crash_count == 1 {
+                                            "1 Crash".to_string()
+                                        } else {
+                                            format!("{} Crashes", rec.crash_count)
+                                        };
+                                        status_pill(
+                                            ui,
+                                            &label,
+                                            ACCENT_RED,
+                                            DANGER_SUBTLE_BG,
+                                            DANGER_SUBTLE_BORDER,
+                                        )
+                                        .on_hover_text("Crash logs captured in this session");
+                                    }
+                                    if rec.pinned {
+                                        status_pill(
+                                            ui,
+                                            "Pinned",
+                                            ACCENT_GOLD,
+                                            ACCENT_GOLD_BG,
+                                            ACCENT_GOLD_BORDER,
+                                        )
+                                        .on_hover_text(
+                                            "Protected from automatic archiving and retention cleanup",
+                                        );
+                                    }
+
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            if rec.archived {
+                                                status_pill(
+                                                    ui,
+                                                    "ZIP",
+                                                    TEXT_MUTED,
+                                                    BG_SURFACE,
+                                                    BORDER_SUBTLE,
+                                                )
+                                                .on_hover_text(
+                                                    "Archived compressed session stored in archive/*.zip",
+                                                );
+                                            } else {
+                                                status_pill(
+                                                    ui,
+                                                    "ACTIVE",
+                                                    ACCENT_CYAN,
+                                                    ACCENT_CYAN_SUBTLE_BG,
+                                                    ACCENT_CYAN_SUBTLE_BORDER,
+                                                )
+                                                .on_hover_text(
+                                                    "Active uncompressed session folder ready for inspection or bundling",
+                                                );
+                                            }
+
+                                            let id_resp = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&rec.session_id)
+                                                            .monospace()
+                                                            .strong()
+                                                            .color(TEXT_PRIMARY),
+                                                    )
+                                                    .truncate()
+                                                    .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "{}\nFull path: {}",
+                                                    rec.session_id,
+                                                    rec.path.display()
+                                                ));
+                                            if id_resp.clicked() {
+                                                *action_select = Some(rec.session_id.clone());
+                                            }
+                                        },
+                                    );
+                                });
+
+                                ui.add_space(5.0);
+
+                                // Row 2: Actions (left) + quiet v0.2.1 telemetry indicators & Delete (right)
+                                hrow_rtl(ui, 26.0, |ui| {
+                                    if subtle_danger_button(ui, "Delete")
+                                        .on_hover_text(
+                                            "Permanently remove this session from disk (asks for confirmation)",
+                                        )
+                                        .clicked()
+                                    {
+                                        *action_delete = Some(DeleteConfirmState {
+                                            session_id: rec.session_id.clone(),
+                                            path: rec.path.clone(),
+                                            archived: rec.archived,
+                                        });
+                                    }
+
+                                    if let Some(tm) = telem {
+                                        if !tm.truncation_notes.is_empty() {
+                                            status_pill(
+                                                ui,
+                                                "Capped",
+                                                ACCENT_AMBER,
+                                                ACCENT_AMBER_BG,
+                                                ACCENT_AMBER_BORDER,
+                                            )
+                                            .on_hover_text(tm.truncation_notes.join("\n"));
+                                        }
+                                        if !tm.jsonl_files.is_empty() {
+                                            let label = format!("{} .jsonl", tm.jsonl_files.len());
+                                            let tip = format!(
+                                                "Intact structured JSONL telemetry (16 MB line-safe cap):\n{}",
+                                                tm.jsonl_files.join("\n")
+                                            );
+                                            status_pill(
+                                                ui,
+                                                &label,
+                                                ACCENT_TEAL,
+                                                ACCENT_TEAL_BG,
+                                                ACCENT_TEAL_BORDER,
+                                            )
+                                            .on_hover_text(tip);
+                                        }
+                                        if tm.papyrus_full_log {
+                                            let tip = if tm.papyrus_full_bytes > 0 {
+                                                format!(
+                                                    "Complete raw logs/Papyrus.0.log ({}) captured alongside papyrus_digest.md",
+                                                    format_size_mb(tm.papyrus_full_bytes)
+                                                )
+                                            } else {
+                                                "Complete raw logs/Papyrus.0.log captured alongside papyrus_digest.md"
+                                                    .to_string()
+                                            };
+                                            status_pill(
+                                                ui,
+                                                "Full Papyrus",
+                                                TEXT_SECONDARY,
+                                                BG_SURFACE,
+                                                BORDER_INPUT,
+                                            )
+                                            .on_hover_text(tip);
+                                        }
+                                    }
+
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            if !rec.archived
+                                                && secondary_accent_button(ui, "Export .zip")
+                                                    .on_hover_text(
+                                                        "Open the privacy-checked export picker to choose media files and create a shareable .zip",
+                                                    )
+                                                    .clicked()
+                                            {
+                                                *action_zip = Some(rec.session_id.clone());
+                                            }
+
+                                            if ui
+                                                .button("Open")
+                                                .on_hover_text(format!(
+                                                    "Open {} in your OS file manager",
+                                                    rec.path.display()
+                                                ))
+                                                .clicked()
+                                            {
+                                                let target = if rec.archived {
+                                                    rec.path.parent().unwrap_or(out_dir)
+                                                } else {
+                                                    &rec.path
+                                                };
+                                                let _ = open::that(target);
+                                            }
+
+                                            if !rec.archived
+                                                && ui
+                                                    .button("Attach Media…")
+                                                    .on_hover_text(
+                                                        "Manually copy a screenshot or video clip into this session's media folder",
+                                                    )
+                                                    .clicked()
+                                            {
+                                                *action_attach = Some(rec.path.clone());
+                                            }
+
+                                            let pin_label = if rec.pinned { "Unpin" } else { "Pin" };
+                                            let pin_tip = if rec.pinned {
+                                                "Allow automatic retention rules to archive or delete this session"
+                                            } else {
+                                                "Protect this session from automatic archiving and deletion"
+                                            };
+                                            if ui.button(pin_label).on_hover_text(pin_tip).clicked()
+                                            {
+                                                *action_pin =
+                                                    Some((rec.session_id.clone(), !rec.pinned));
+                                            }
+                                        },
+                                    );
+                                });
+                            })
+                            .response;
+
+                        if card_resp.interact(egui::Sense::click()).clicked() {
+                            *action_select = Some(rec.session_id.clone());
+                        }
+
+                        // Subtle 3px left state rail for scannability (paired with explicit text pills)
+                        let rail_color = if rec.crash_count > 0 {
+                            Some(ACCENT_RED)
+                        } else if rec.pinned {
+                            Some(ACCENT_GOLD)
+                        } else if is_selected {
+                            Some(ACCENT_CYAN)
+                        } else if !rec.archived {
+                            Some(ACCENT_CYAN_SUBTLE_BORDER)
+                        } else {
+                            None
+                        };
+                        if let Some(color) = rail_color {
+                            let stripe = egui::Rect::from_min_max(
+                                card_resp.rect.min + egui::vec2(1.0, 4.0),
+                                egui::pos2(card_resp.rect.min.x + 4.0, card_resp.rect.max.y - 4.0),
+                            );
+                            ui.painter()
+                                .rect_filled(stripe, egui::CornerRadius::same(2), color);
+                        }
+
+                        ui.add_space(5.0);
+                    }
+
+                    if visible.is_empty() {
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "No sessions match \"{}\".",
+                                    filter_text.trim()
+                                ))
+                                .color(TEXT_MUTED),
+                            );
+                            if ui.button("Clear Filter").clicked() {
+                                *clear_filter = true;
+                            }
+                        });
+                    }
+                });
+        };
+
+        if wide_mode {
+            let selected_rec = self
+                .selected_session_id
+                .as_deref()
+                .and_then(|sel| self.sessions.iter().find(|s| s.session_id == sel))
+                .or_else(|| visible_indices.first().map(|&i| &self.sessions[i]));
+            let watcher_status = self.shared.lock().unwrap().status.clone();
+
+            let total_w = ui.available_width();
+            let gap = 12.0_f32;
+            let right_w = (total_w * 0.31_f32).clamp(340.0, 395.0);
+            let left_w = (total_w - gap - right_w).max(540.0);
+            let panel_h = ui.available_height();
+
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, panel_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(left_w);
+                        ui.set_max_width(left_w);
+                        render_session_list(
+                            ui,
+                            &self.sessions,
+                            &self.session_telemetry,
+                            &visible_indices,
+                            self.selected_session_id.as_deref(),
+                            true,
+                            &self.session_filter,
+                            &out,
+                            &mut action_select,
+                            &mut action_pin,
+                            &mut action_zip,
+                            &mut action_attach,
+                            &mut action_delete,
+                            &mut clear_filter,
+                        );
+                    },
+                );
+
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_w, panel_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(right_w);
+                        ui.set_max_width(right_w);
+                        egui::ScrollArea::vertical()
+                            .id_salt("session_inspector_scroll")
+                            .show(ui, |ui| {
+                                if let WatcherStatus::GameRunning { pid, started_utc } =
+                                    &watcher_status
+                                {
+                                    callout_banner(
                                         ui,
-                                        "ACTIVE",
                                         ACCENT_CYAN,
                                         ACCENT_CYAN_SUBTLE_BG,
                                         ACCENT_CYAN_SUBTLE_BORDER,
-                                    )
-                                    .on_hover_text(
-                                        "Active uncompressed session folder ready for inspection or bundling",
+                                        "LIVE GAME",
+                                        &format!(
+                                            "Starfield.exe (PID {pid}) started at {} UTC. Snapshot triggers on exit.",
+                                            started_utc.format("%H:%M:%S")
+                                        ),
+                                    );
+                                    ui.add_space(7.0);
+                                }
+
+                                if let Some(rec) = selected_rec {
+                                    let badge = if rec.archived { "ARCHIVE .ZIP" } else { "ACTIVE" };
+                                    let tm = self.session_telemetry.get(&rec.session_id);
+
+                                    section_card(
+                                        ui,
+                                        "SESSION INSPECTOR",
+                                        None,
+                                        Some(badge),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&rec.session_id)
+                                                        .monospace()
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(TEXT_PRIMARY),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(format!(
+                                                "{}\n{}",
+                                                rec.session_id,
+                                                rec.path.display()
+                                            ));
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Captured {} UTC",
+                                                    rec.timestamp_utc.format("%Y-%m-%d %H:%M:%S")
+                                                ))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                            );
+
+                                            ui.add_space(6.0);
+                                            egui::Grid::new("session_inspector_grid")
+                                                .num_columns(2)
+                                                .spacing([12.0, 5.0])
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new("Disk Size:")
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(format_size_mb(
+                                                            rec.bytes,
+                                                        ))
+                                                        .monospace()
+                                                        .color(TEXT_PRIMARY),
+                                                    )
+                                                    .on_hover_text(format!("{} bytes", rec.bytes));
+                                                    ui.end_row();
+
+                                                    ui.label(
+                                                        egui::RichText::new("Env Hash:")
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            rec.env_fingerprint
+                                                                .as_deref()
+                                                                .unwrap_or("—"),
+                                                        )
+                                                        .monospace()
+                                                        .color(TEXT_SECONDARY),
+                                                    )
+                                                    .on_hover_text(
+                                                        "SHA-256 prefix fingerprinting load order, SFSE DLLs, INIs, and tracked loose files",
+                                                    );
+                                                    ui.end_row();
+
+                                                    ui.label(
+                                                        egui::RichText::new("Crash Logs:")
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            rec.crash_count.to_string(),
+                                                        )
+                                                        .monospace()
+                                                        .color(if rec.crash_count > 0 {
+                                                            ACCENT_RED
+                                                        } else {
+                                                            TEXT_SECONDARY
+                                                        }),
+                                                    );
+                                                    ui.end_row();
+
+                                                    ui.label(
+                                                        egui::RichText::new("Papyrus Errors:")
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            rec.papyrus_errors.to_string(),
+                                                        )
+                                                        .monospace()
+                                                        .color(if rec.papyrus_errors > 0 {
+                                                            ACCENT_AMBER
+                                                        } else {
+                                                            TEXT_SECONDARY
+                                                        }),
+                                                    );
+                                                    ui.end_row();
+
+                                                    ui.label(
+                                                        egui::RichText::new("Full Papyrus.0.log:")
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                    let (pap_txt, pap_col) = match tm {
+                                                        Some(t) if t.papyrus_full_log => {
+                                                            let sz = if t.papyrus_full_bytes > 0 {
+                                                                format!(
+                                                                    "Captured ({})",
+                                                                    format_size_mb(
+                                                                        t.papyrus_full_bytes
+                                                                    )
+                                                                )
+                                                            } else {
+                                                                "Captured".to_string()
+                                                            };
+                                                            (sz, ACCENT_GREEN)
+                                                        }
+                                                        _ if rec.archived => {
+                                                            ("Inside .zip archive".to_string(), TEXT_MUTED)
+                                                        }
+                                                        _ => ("Digest only".to_string(), TEXT_MUTED),
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new(pap_txt)
+                                                            .monospace()
+                                                            .color(pap_col),
+                                                    );
+                                                    ui.end_row();
+
+                                                    ui.label(
+                                                        egui::RichText::new("Telemetry (.jsonl):")
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                    let jcount =
+                                                        tm.map_or(0, |t| t.jsonl_files.len());
+                                                    let (j_txt, j_col) = if jcount > 0 {
+                                                        (
+                                                            format!("{jcount} intact file(s)"),
+                                                            ACCENT_TEAL,
+                                                        )
+                                                    } else if rec.archived {
+                                                        ("Inside .zip archive".to_string(), TEXT_MUTED)
+                                                    } else {
+                                                        ("None in session".to_string(), TEXT_MUTED)
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new(j_txt)
+                                                            .monospace()
+                                                            .color(j_col),
+                                                    );
+                                                    ui.end_row();
+                                                });
+
+                                            if let Some(t) = tm {
+                                                if !t.jsonl_files.is_empty() {
+                                                    ui.add_space(7.0);
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            "Captured .jsonl Telemetry",
+                                                        )
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(TEXT_SECONDARY),
+                                                    );
+                                                    ui.add_space(2.0);
+                                                    recessed_list_frame(ui, |ui| {
+                                                        for (idx, rel) in
+                                                            t.jsonl_files.iter().take(6).enumerate()
+                                                        {
+                                                            if idx > 0 {
+                                                                ui.separator();
+                                                            }
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(rel)
+                                                                        .monospace()
+                                                                        .size(11.5)
+                                                                        .color(ACCENT_TEAL),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(rel);
+                                                        }
+                                                        if t.jsonl_files.len() > 6 {
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "+{} more .jsonl file(s)",
+                                                                    t.jsonl_files.len() - 6
+                                                                ))
+                                                                .size(11.0)
+                                                                .color(TEXT_MUTED),
+                                                            );
+                                                        }
+                                                    });
+                                                }
+
+                                                if !t.truncation_notes.is_empty() {
+                                                    ui.add_space(7.0);
+                                                    callout_banner(
+                                                        ui,
+                                                        ACCENT_AMBER,
+                                                        ACCENT_AMBER_BG,
+                                                        ACCENT_AMBER_BORDER,
+                                                        "CAPPED",
+                                                        &t.truncation_notes.join(" · "),
+                                                    );
+                                                }
+                                            }
+
+                                            ui.add_space(10.0);
+                                            ui.separator();
+                                            ui.add_space(6.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                if !rec.archived
+                                                    && secondary_accent_button(ui, "Export .zip")
+                                                        .on_hover_text(
+                                                            "Open privacy-checked export picker for this session",
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    action_zip = Some(rec.session_id.clone());
+                                                }
+                                                let open_label = if rec.archived {
+                                                    "Open Archive"
+                                                } else {
+                                                    "Open Folder"
+                                                };
+                                                if ui
+                                                    .button(open_label)
+                                                    .on_hover_text(format!(
+                                                        "Open {} (Enter)",
+                                                        rec.path.display()
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    let target = if rec.archived {
+                                                        rec.path.parent().unwrap_or(&out)
+                                                    } else {
+                                                        &rec.path
+                                                    };
+                                                    let _ = open::that(target);
+                                                }
+                                                let pin_label =
+                                                    if rec.pinned { "Unpin" } else { "Pin" };
+                                                if ui
+                                                    .button(pin_label)
+                                                    .on_hover_text(if rec.pinned {
+                                                        "Allow retention rules to archive or delete this session"
+                                                    } else {
+                                                        "Protect this session from automatic retention"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    action_pin = Some((
+                                                        rec.session_id.clone(),
+                                                        !rec.pinned,
+                                                    ));
+                                                }
+                                            });
+                                        },
                                     );
                                 }
-
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&rec.session_id)
-                                            .monospace()
-                                            .strong()
-                                            .color(TEXT_PRIMARY),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(format!(
-                                    "{}\nFull path: {}",
-                                    rec.session_id,
-                                    rec.path.display()
-                                ));
                             });
-                        });
-
-                        ui.add_space(5.0);
-
-                        // Row 2: Action hierarchy (quiet Pin/Attach/Open, tinted Export .zip, quiet right Delete)
-                        hrow_rtl(ui, 26.0, |ui| {
-                            if subtle_danger_button(ui, "Delete")
-                                .on_hover_text(
-                                    "Permanently remove this session from disk (asks for confirmation)",
-                                )
-                                .clicked()
-                            {
-                                action_delete = Some(DeleteConfirmState {
-                                    session_id: rec.session_id.clone(),
-                                    path: rec.path.clone(),
-                                    archived: rec.archived,
-                                });
-                            }
-
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                if !rec.archived
-                                    && secondary_accent_button(ui, "Export .zip")
-                                        .on_hover_text(
-                                            "Open the privacy-checked export picker to choose media files and create a shareable .zip",
-                                        )
-                                        .clicked()
-                                {
-                                    action_zip = Some(rec.session_id.clone());
-                                }
-
-                                if ui
-                                    .button("Open")
-                                    .on_hover_text(format!(
-                                        "Open {} in your OS file manager",
-                                        rec.path.display()
-                                    ))
-                                    .clicked()
-                                {
-                                    let target = if rec.archived {
-                                        rec.path.parent().unwrap_or(&out)
-                                    } else {
-                                        &rec.path
-                                    };
-                                    let _ = open::that(target);
-                                }
-
-                                if !rec.archived
-                                    && ui
-                                        .button("Attach Media…")
-                                        .on_hover_text(
-                                            "Manually copy a screenshot or video clip into this session's media folder",
-                                        )
-                                        .clicked()
-                                {
-                                    action_attach = Some(rec.path.clone());
-                                }
-
-                                let pin_label = if rec.pinned { "Unpin" } else { "Pin" };
-                                let pin_tip = if rec.pinned {
-                                    "Allow automatic retention rules to archive or delete this session"
-                                } else {
-                                    "Protect this session from automatic archiving and deletion"
-                                };
-                                if ui.button(pin_label).on_hover_text(pin_tip).clicked() {
-                                    action_pin = Some((rec.session_id.clone(), !rec.pinned));
-                                }
-                            });
-                        });
-                    })
-                    .response;
-
-                // Subtle 3px left state rail for scannability (paired with explicit text pills)
-                let rail_color = if rec.crash_count > 0 {
-                    Some(ACCENT_RED)
-                } else if rec.pinned {
-                    Some(ACCENT_GOLD)
-                } else if !rec.archived {
-                    Some(ACCENT_CYAN_SUBTLE_BORDER)
-                } else {
-                    None
-                };
-                if let Some(color) = rail_color {
-                    let stripe = egui::Rect::from_min_max(
-                        card_resp.rect.min + egui::vec2(1.0, 4.0),
-                        egui::pos2(card_resp.rect.min.x + 4.0, card_resp.rect.max.y - 4.0),
-                    );
-                    ui.painter()
-                        .rect_filled(stripe, egui::CornerRadius::same(2), color);
-                }
-
-                ui.add_space(5.0);
-            }
-
-            if matched_count == 0 {
-                ui.add_space(16.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "No sessions match \"{}\". Clear the filter to view all {} session(s).",
-                        self.session_filter.trim(),
-                        self.sessions.len()
-                    ))
-                    .color(TEXT_MUTED),
+                    },
                 );
-            }
-        });
+            });
+        } else {
+            render_session_list(
+                ui,
+                &self.sessions,
+                &self.session_telemetry,
+                &visible_indices,
+                self.selected_session_id.as_deref(),
+                false,
+                &self.session_filter,
+                &out,
+                &mut action_select,
+                &mut action_pin,
+                &mut action_zip,
+                &mut action_attach,
+                &mut action_delete,
+                &mut clear_filter,
+            );
+        }
 
+        if clear_filter {
+            self.session_filter.clear();
+        }
+        if let Some(sid) = action_select {
+            self.selected_session_id = Some(sid);
+        }
         if let Some((sid, pin)) = action_pin {
             let mut state = CollectorState::load(&out);
             if pin {
@@ -1258,6 +1922,185 @@ impl SnapshotApp {
             "{} · {}",
             self.discovered.os_name, self.discovered.platform_tag
         );
+        let wide_mode = ui.available_width() >= WIDE_BREAKPOINT;
+        let discovered = &self.discovered;
+        let new_watched_proc = &mut self.new_watched_proc;
+        let status_toast = &mut self.status_toast;
+
+        let render_log_capture = |ui: &mut egui::Ui, cfg: &mut AppConfig, changed: &mut bool| {
+            section_card(
+                ui,
+                "LOG CAPTURE",
+                None,
+                Some("50 MB Papyrus · 16 MB .jsonl"),
+                |ui| {
+                    *changed |= ui
+                        .checkbox(
+                            &mut cfg.capture_full_papyrus_log,
+                            "Capture full Papyrus.0.log (alongside digest)",
+                        )
+                        .on_hover_text(
+                            "Copies the complete raw Papyrus.0.log into logs/Papyrus.0.log alongside papyrus_digest.md whenever Papyrus logging is enabled and fresh (line-aligned 50 MB safety cap, secrets redacted, included in .zip exports). Structured *.jsonl telemetry (e.g. RuntimeInspector_*.jsonl) is also captured intact up to 16 MB.",
+                        )
+                        .changed();
+                },
+            );
+        };
+
+        let render_startup =
+            |ui: &mut egui::Ui, cfg: &mut AppConfig, changed: &mut bool, toast: &mut String| {
+                section_card(ui, "STARTUP & NOTIFICATIONS", None, None, |ui| {
+                    *changed |= ui
+                        .checkbox(
+                            &mut cfg.watcher.show_collect_popup,
+                            "Show progress & completion popup on manual 'Collect Now'",
+                        )
+                        .on_hover_text(
+                            "Display a progress spinner and verified summary modal whenever you trigger a manual snapshot.",
+                        )
+                        .changed();
+
+                    if ui
+                        .checkbox(
+                            &mut cfg.watcher.start_on_login,
+                            "Start automatically on OS login (minimized to tray)",
+                        )
+                        .on_hover_text(
+                            "Register Starfield Session Snapshot to launch quietly in your system tray when you sign in.",
+                        )
+                        .changed()
+                    {
+                        match set_autostart(cfg.watcher.start_on_login) {
+                            Ok(msg) => *toast = msg,
+                            Err(e) => *toast = e,
+                        }
+                        *changed = true;
+                    }
+                });
+            };
+
+        let render_companions =
+            |ui: &mut egui::Ui,
+             cfg: &mut AppConfig,
+             new_proc: &mut String,
+             changed: &mut bool| {
+                section_card(
+                    ui,
+                    "COMPANION PROCESSES",
+                    Some("External tools (overlays, audio bridges, mod helpers) recorded as running / not running in each snapshot."),
+                    None,
+                    |ui| {
+                        let mut remove_idx = None;
+                        if !cfg.watcher.watched_processes.is_empty() {
+                            recessed_list_frame(ui, |ui| {
+                                for (i, p) in cfg.watcher.watched_processes.iter().enumerate() {
+                                    if i > 0 {
+                                        ui.separator();
+                                    }
+                                    hrow_rtl(ui, 24.0, |ui| {
+                                        if subtle_danger_button(ui, "Remove")
+                                            .on_hover_text(format!("Stop tracking {}", p))
+                                            .clicked()
+                                        {
+                                            remove_idx = Some(i);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(p)
+                                                        .monospace()
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                            },
+                                        );
+                                    });
+                                }
+                            });
+                            ui.add_space(5.0);
+                        }
+                        if let Some(i) = remove_idx {
+                            cfg.watcher.watched_processes.remove(i);
+                            *changed = true;
+                        }
+
+                        ui.horizontal(|ui| {
+                            let browse_w = 78.0_f32;
+                            let add_w = 96.0_f32;
+                            let gap = ui.spacing().item_spacing.x;
+                            let input_w =
+                                (ui.available_width() - browse_w - add_w - gap * 2.0).max(120.0);
+
+                            let proc_edit = ui
+                                .add(
+                                    egui::TextEdit::singleline(new_proc)
+                                        .hint_text("Process name or Browse .exe (e.g., CompanionApp.exe)")
+                                        .desired_width(input_w),
+                                )
+                                .on_hover_text(
+                                    "Type an executable name or paste a full path (auto-normalized to filename), then press Enter or click Add Process.",
+                                );
+                            let submit_enter = proc_edit.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                            if ui
+                                .add_sized([browse_w, 24.0], egui::Button::new("Browse…"))
+                                .on_hover_text(
+                                    "Pick an executable via File Explorer and add its process name automatically",
+                                )
+                                .clicked()
+                            {
+                                let picked = if cfg!(windows) {
+                                    rfd::FileDialog::new()
+                                        .add_filter("Executables", &["exe"])
+                                        .pick_file()
+                                } else {
+                                    rfd::FileDialog::new().pick_file()
+                                };
+                                if let Some(path) = picked {
+                                    let norm = normalize_process_target(&path.to_string_lossy());
+                                    if !norm.is_empty()
+                                        && !cfg
+                                            .watcher
+                                            .watched_processes
+                                            .iter()
+                                            .any(|x| x.eq_ignore_ascii_case(&norm))
+                                    {
+                                        cfg.watcher.watched_processes.push(norm);
+                                        *changed = true;
+                                    }
+                                }
+                            }
+
+                            let can_add = !new_proc.trim().is_empty();
+                            let add_clicked = ui
+                                .add_enabled(
+                                    can_add,
+                                    egui::Button::new("Add Process")
+                                        .min_size(egui::vec2(add_w, 24.0)),
+                                )
+                                .on_hover_text("Add this executable to the companion process checklist")
+                                .on_disabled_hover_text("Enter a process name or use Browse… first.")
+                                .clicked();
+
+                            if (add_clicked || submit_enter) && can_add {
+                                let norm = normalize_process_target(new_proc);
+                                if !norm.is_empty()
+                                    && !cfg
+                                        .watcher
+                                        .watched_processes
+                                        .iter()
+                                        .any(|x| x.eq_ignore_ascii_case(&norm))
+                                {
+                                    cfg.watcher.watched_processes.push(norm);
+                                    new_proc.clear();
+                                    *changed = true;
+                                }
+                            }
+                        });
+                    },
+                );
+            };
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             section_card(
@@ -1284,7 +2127,7 @@ impl SnapshotApp {
                     egui::Grid::new("setup_paths_grid")
                         .num_columns(2)
                         .min_col_width(label_col_w)
-                        .spacing([grid_col_gap, 6.0])
+                        .spacing([grid_col_gap, 3.0])
                         .show(ui, |ui| {
                             ui.label("Mod Manager:").on_hover_text(
                                 "Choose how Starfield mods are managed, or leave on Auto-Detect to check MO2, Vortex, and Direct installs.",
@@ -1310,7 +2153,11 @@ impl SnapshotApp {
                                             changed = true;
                                         }
                                     }
-                                });
+                                })
+                                .response
+                                .on_hover_text(
+                                    "Select Auto-Detect, MO2, Vortex, or Direct / Creations install layout.",
+                                );
                             ui.end_row();
 
                             let path_row = |ui: &mut egui::Ui,
@@ -1355,15 +2202,15 @@ impl SnapshotApp {
                                     }
 
                                     if ui
-                                        .add_sized([browse_w, 26.0], egui::Button::new("Browse…"))
+                                        .add_sized([browse_w, 24.0], egui::Button::new("Browse…"))
                                         .on_hover_text(if pick_file {
                                             format!(
-                                                "Select a file for {}",
+                                                "Browse for {} file",
                                                 label.trim_end_matches(':')
                                             )
                                         } else {
                                             format!(
-                                                "Select a folder for {}",
+                                                "Browse for {} folder",
                                                 label.trim_end_matches(':')
                                             )
                                         })
@@ -1382,7 +2229,7 @@ impl SnapshotApp {
 
                                     if slot.is_some() {
                                         if ui
-                                            .add_sized([clear_w, 26.0], egui::Button::new("×"))
+                                            .add_sized([clear_w, 24.0], egui::Button::new("×"))
                                             .on_hover_text(
                                                 "Clear custom override and return to auto-detect",
                                             )
@@ -1392,7 +2239,7 @@ impl SnapshotApp {
                                             row_changed = true;
                                         }
                                     } else {
-                                        ui.allocate_space(egui::vec2(clear_w, 26.0));
+                                        ui.allocate_space(egui::vec2(clear_w, 24.0));
                                     }
                                 });
                                 ui.end_row();
@@ -1404,7 +2251,7 @@ impl SnapshotApp {
                                 "Game Root:",
                                 "Folder containing Starfield.exe and the Data directory.",
                                 &mut cfg.paths.game_root,
-                                self.discovered.game_root.as_ref(),
+                                discovered.game_root.as_ref(),
                                 false,
                             );
                             changed |= path_row(
@@ -1412,7 +2259,7 @@ impl SnapshotApp {
                                 "My Games / Docs:",
                                 "Folder containing StarfieldCustom.ini, Logs\\Script, and SFSE logs.",
                                 &mut cfg.paths.docs_root,
-                                self.discovered.docs_root.as_ref(),
+                                discovered.docs_root.as_ref(),
                                 false,
                             );
                             changed |= path_row(
@@ -1420,7 +2267,7 @@ impl SnapshotApp {
                                 "Plugins.txt:",
                                 "Active load order file used by Starfield and Creations.",
                                 &mut cfg.paths.plugins_txt,
-                                self.discovered.plugins_txt.as_ref(),
+                                discovered.plugins_txt.as_ref(),
                                 true,
                             );
                             let default_out = AppConfig::default_output_root();
@@ -1442,7 +2289,7 @@ impl SnapshotApp {
                                     "MO2 Instance Dir:",
                                     "Mod Organizer 2 instance root containing ModOrganizer.ini, mods/, and profiles/.",
                                     &mut cfg.mod_manager.mo2_instance_dir,
-                                    self.discovered.mo2_instance_dir.as_ref(),
+                                    discovered.mo2_instance_dir.as_ref(),
                                     false,
                                 );
                                 ui.label("MO2 Profile (optional):").on_hover_text(
@@ -1477,7 +2324,7 @@ impl SnapshotApp {
                                     "Proton / Wine Prefix:",
                                     "Steam Proton compatdata or Wine prefix containing Starfield's virtual C: drive.",
                                     &mut cfg.paths.wine_prefix,
-                                    self.discovered.wine_prefix.as_ref(),
+                                    discovered.wine_prefix.as_ref(),
                                     false,
                                 );
                             }
@@ -1487,155 +2334,29 @@ impl SnapshotApp {
 
             ui.add_space(7.0);
 
-            section_card(
-                ui,
-                "COMPANION PROCESSES",
-                Some("External tools (overlays, audio bridges, mod helpers) recorded as running / not running in each snapshot."),
-                None,
-                |ui| {
-                    let mut remove_idx = None;
-                    for (i, p) in cfg.watcher.watched_processes.iter().enumerate() {
-                        egui::Frame::NONE
-                            .fill(BG_INPUT)
-                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .corner_radius(egui::CornerRadius::same(5))
-                            .inner_margin(egui::Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                hrow_rtl(ui, 24.0, |ui| {
-                                    if subtle_danger_button(ui, "Remove")
-                                        .on_hover_text(format!("Stop tracking {}", p))
-                                        .clicked()
-                                    {
-                                        remove_idx = Some(i);
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                egui::RichText::new(p)
-                                                    .monospace()
-                                                    .color(TEXT_PRIMARY),
-                                            );
-                                        },
-                                    );
-                                });
-                            });
-                    }
-                    if let Some(i) = remove_idx {
-                        cfg.watcher.watched_processes.remove(i);
-                        changed = true;
-                    }
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let browse_w = 78.0_f32;
-                        let add_w = 96.0_f32;
-                        let gap = ui.spacing().item_spacing.x;
-                        let input_w = (ui.available_width() - browse_w - add_w - gap * 2.0).max(140.0);
-
-                        let proc_edit = ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.new_watched_proc)
-                                    .hint_text("Process name or Browse for .exe (e.g., CompanionApp.exe)")
-                                    .desired_width(input_w),
-                            )
-                            .on_hover_text(
-                                "Type an executable name or paste a full path (auto-normalized to filename), then press Enter or click Add Process.",
-                            );
-                        let submit_enter =
-                            proc_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-                        if ui
-                            .add_sized([browse_w, 26.0], egui::Button::new("Browse…"))
-                            .on_hover_text("Pick an executable via File Explorer and add its process name automatically")
-                            .clicked()
-                        {
-                            let picked = if cfg!(windows) {
-                                rfd::FileDialog::new()
-                                    .add_filter("Executables", &["exe"])
-                                    .pick_file()
-                            } else {
-                                rfd::FileDialog::new().pick_file()
-                            };
-                            if let Some(path) = picked {
-                                let norm = normalize_process_target(&path.to_string_lossy());
-                                if !norm.is_empty()
-                                    && !cfg
-                                        .watcher
-                                        .watched_processes
-                                        .iter()
-                                        .any(|x| x.eq_ignore_ascii_case(&norm))
-                                {
-                                    cfg.watcher.watched_processes.push(norm);
-                                    changed = true;
-                                }
-                            }
-                        }
-
-                        let can_add = !self.new_watched_proc.trim().is_empty();
-                        let add_clicked = ui
-                            .add_enabled(
-                                can_add,
-                                egui::Button::new("Add Process").min_size(egui::vec2(add_w, 26.0)),
-                            )
-                            .on_hover_text("Add this executable to the companion process checklist")
-                            .on_disabled_hover_text("Enter a process name or use Browse… first.")
-                            .clicked();
-
-                        if (add_clicked || submit_enter) && can_add {
-                            let norm = normalize_process_target(&self.new_watched_proc);
-                            if !norm.is_empty()
-                                && !cfg
-                                    .watcher
-                                    .watched_processes
-                                    .iter()
-                                    .any(|x| x.eq_ignore_ascii_case(&norm))
-                            {
-                                cfg.watcher.watched_processes.push(norm);
-                                self.new_watched_proc.clear();
-                                changed = true;
-                            }
-                        }
-                    });
-                },
-            );
-
-            ui.add_space(7.0);
-
-            section_card(
-                ui,
-                "STARTUP & NOTIFICATIONS",
-                None,
-                None,
-                |ui| {
-                    changed |= ui
-                        .checkbox(
-                            &mut cfg.watcher.show_collect_popup,
-                            "Show progress & completion popup on manual 'Collect Now'",
-                        )
-                        .on_hover_text(
-                            "Display a progress spinner and verified summary modal whenever you trigger a manual snapshot.",
-                        )
-                        .changed();
-
-                    if ui
-                        .checkbox(
-                            &mut cfg.watcher.start_on_login,
-                            "Start automatically on OS login (minimized to tray)",
-                        )
-                        .on_hover_text(
-                            "Register Starfield Session Snapshot to launch quietly in your system tray when you sign in.",
-                        )
-                        .changed()
-                    {
-                        match set_autostart(cfg.watcher.start_on_login) {
-                            Ok(msg) => self.status_toast = msg,
-                            Err(e) => self.status_toast = e,
-                        }
-                        changed = true;
-                    }
-                },
-            );
+            if wide_mode {
+                let mut state = (&mut cfg, &mut changed, new_watched_proc, status_toast);
+                two_col_layout(
+                    ui,
+                    0.50,
+                    10.0,
+                    &mut state,
+                    |ui, (cfg, changed, _, toast)| {
+                        render_log_capture(ui, cfg, changed);
+                        ui.add_space(7.0);
+                        render_startup(ui, cfg, changed, toast);
+                    },
+                    |ui, (cfg, changed, new_proc, _)| {
+                        render_companions(ui, cfg, new_proc, changed);
+                    },
+                );
+            } else {
+                render_log_capture(ui, &mut cfg, &mut changed);
+                ui.add_space(7.0);
+                render_companions(ui, &mut cfg, new_watched_proc, &mut changed);
+                ui.add_space(7.0);
+                render_startup(ui, &mut cfg, &mut changed, status_toast);
+            }
         });
 
         if changed {
@@ -1648,15 +2369,16 @@ impl SnapshotApp {
     fn ui_media_tab(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         let mut cfg = self.shared.lock().unwrap().config.clone();
+        let wide_mode = ui.available_width() >= WIDE_BREAKPOINT;
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        let render_session_media = |ui: &mut egui::Ui, cfg: &mut AppConfig, changed: &mut bool| {
             section_card(
                 ui,
                 "SESSION MEDIA CAPTURE",
                 Some("Automatically associate screenshots and clips recorded during your Starfield play window."),
                 None,
                 |ui| {
-                    changed |= ui
+                    *changed |= ui
                         .checkbox(
                             &mut cfg.media.enabled,
                             "Associate screenshots & clips captured during each session",
@@ -1669,7 +2391,7 @@ impl SnapshotApp {
                     ui.add_space(4.0);
                     ui.add_enabled_ui(cfg.media.enabled, |ui| {
                         ui.indent("media_capture_opts", |ui| {
-                            changed |= ui
+                            *changed |= ui
                                 .checkbox(
                                     &mut cfg.media.auto_detect_dirs,
                                     "Auto-detect Steam, ShareX, Xbox Game Bar, NVIDIA ShadowPlay, and AMD ReLive folders",
@@ -1677,8 +2399,11 @@ impl SnapshotApp {
                                 .on_hover_text(
                                     "Automatically scan standard capture folders for media saved while Starfield was running.",
                                 )
+                                .on_disabled_hover_text(
+                                    "Enable 'Associate screenshots & clips' above first.",
+                                )
                                 .changed();
-                            changed |= ui
+                            *changed |= ui
                                 .checkbox(
                                     &mut cfg.media.scan_subfolders,
                                     "Scan nested subfolders (supports ShareX YYYY-MM, OBS date folders, etc.)",
@@ -1686,8 +2411,11 @@ impl SnapshotApp {
                                 .on_hover_text(
                                     "Recursively inspect date-organized subfolders inside capture directories.",
                                 )
+                                .on_disabled_hover_text(
+                                    "Enable 'Associate screenshots & clips' above first.",
+                                )
                                 .changed();
-                            changed |= ui
+                            *changed |= ui
                                 .checkbox(
                                     &mut cfg.media.filter_shared_folders_by_game_name,
                                     "Only auto-collect files containing 'Starfield' in shared capture folders (Recommended)",
@@ -1695,14 +2423,20 @@ impl SnapshotApp {
                                 .on_hover_text(
                                     "Prevents unrelated desktop screenshots (browser, Discord, etc.) in shared folders like ShareX or Pictures\\Screenshots from being swept into a session.",
                                 )
+                                .on_disabled_hover_text(
+                                    "Enable 'Associate screenshots & clips' above first.",
+                                )
                                 .changed();
-                            changed |= ui
+                            *changed |= ui
                                 .checkbox(
                                     &mut cfg.media.copy_screenshots,
                                     "Copy session screenshots into snapshot folder",
                                 )
                                 .on_hover_text(
                                     "Copies matched screenshots into the session's media/ folder so they stay preserved even if you clean up your capture directory.",
+                                )
+                                .on_disabled_hover_text(
+                                    "Enable 'Associate screenshots & clips' above first.",
                                 )
                                 .changed();
 
@@ -1714,7 +2448,7 @@ impl SnapshotApp {
                                     ui.label("Copy videos smaller than:").on_hover_text(
                                         "Videos under this size are copied into the snapshot; larger videos are linked by file path metadata only.",
                                     );
-                                    changed |= drag_value_fixed(
+                                    *changed |= drag_value_fixed(
                                         ui,
                                         &mut cfg.media.copy_videos_under_mb,
                                         0..=500,
@@ -1731,7 +2465,7 @@ impl SnapshotApp {
                                     ui.label("Post-exit grace window:").on_hover_text(
                                         "Includes clips saved shortly after Starfield exits (useful for ShadowPlay / Game Bar instant-replay dumps).",
                                     );
-                                    changed |= drag_value_fixed(
+                                    *changed |= drag_value_fixed(
                                         ui,
                                         &mut cfg.media.post_exit_grace_seconds,
                                         0..=300,
@@ -1749,16 +2483,16 @@ impl SnapshotApp {
                     });
                 },
             );
+        };
 
-            ui.add_space(7.0);
-
+        let render_ffmpeg = |ui: &mut egui::Ui, cfg: &mut AppConfig, changed: &mut bool| {
             section_card(
                 ui,
                 "FFMPEG CLIP SLICER (OPTIONAL)",
                 Some("Zero install required; only used when enabled and ffmpeg is available on PATH."),
                 None,
                 |ui| {
-                    changed |= ui
+                    *changed |= ui
                         .checkbox(
                             &mut cfg.media.ffmpeg_slice_enabled,
                             "Slice large videos into compact 720p clips when ffmpeg is installed",
@@ -1774,7 +2508,7 @@ impl SnapshotApp {
                                 ui.label("Target clip size:").on_hover_text(
                                     "Approximate target file size for generated 720p troubleshooting clips (e.g., 8 MB for free Discord uploads).",
                                 );
-                                changed |= drag_value_fixed(
+                                *changed |= drag_value_fixed(
                                     ui,
                                     &mut cfg.media.ffmpeg_target_mb,
                                     4..=50,
@@ -1791,24 +2525,24 @@ impl SnapshotApp {
                     }
                 },
             );
+        };
 
-            ui.add_space(7.0);
-
+        let render_watch_folders = |ui: &mut egui::Ui, cfg: &mut AppConfig, changed: &mut bool| {
             section_card(
                 ui,
                 "CUSTOM WATCH FOLDERS",
                 Some("Additional capture directories (OBS, ShareX, custom Capture roots) scanned for session media."),
                 None,
                 |ui| {
+                    let max_chars = ((ui.available_width() - 120.0) / 7.5).clamp(38.0, 84.0) as usize;
                     let mut remove_idx = None;
-                    for (i, dir) in cfg.media.watch_dirs.iter().enumerate() {
-                        let path_str = dir.display().to_string();
-                        egui::Frame::NONE
-                            .fill(BG_INPUT)
-                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .corner_radius(egui::CornerRadius::same(5))
-                            .inner_margin(egui::Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
+                    if !cfg.media.watch_dirs.is_empty() {
+                        recessed_list_frame(ui, |ui| {
+                            for (i, dir) in cfg.media.watch_dirs.iter().enumerate() {
+                                if i > 0 {
+                                    ui.separator();
+                                }
+                                let path_str = dir.display().to_string();
                                 hrow_rtl(ui, 24.0, |ui| {
                                     if subtle_danger_button(ui, "Remove")
                                         .on_hover_text(format!("Stop watching {}", path_str))
@@ -1822,7 +2556,7 @@ impl SnapshotApp {
                                             ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new(middle_truncate(
-                                                        &path_str, 76,
+                                                        &path_str, max_chars,
                                                     ))
                                                     .monospace()
                                                     .color(TEXT_SECONDARY),
@@ -1833,13 +2567,14 @@ impl SnapshotApp {
                                         },
                                     );
                                 });
-                            });
+                            }
+                        });
+                        ui.add_space(5.0);
                     }
                     if let Some(i) = remove_idx {
                         cfg.media.watch_dirs.remove(i);
-                        changed = true;
+                        *changed = true;
                     }
-                    ui.add_space(4.0);
                     if ui
                         .button("Add Capture Folder…")
                         .on_hover_text(
@@ -1850,12 +2585,38 @@ impl SnapshotApp {
                         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                             if !cfg.media.watch_dirs.contains(&folder) {
                                 cfg.media.watch_dirs.push(folder);
-                                changed = true;
+                                *changed = true;
                             }
                         }
                     }
                 },
             );
+        };
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if wide_mode {
+                let mut state = (&mut cfg, &mut changed);
+                two_col_layout(
+                    ui,
+                    0.52,
+                    10.0,
+                    &mut state,
+                    |ui, (cfg, changed)| {
+                        render_session_media(ui, cfg, changed);
+                    },
+                    |ui, (cfg, changed)| {
+                        render_ffmpeg(ui, cfg, changed);
+                        ui.add_space(7.0);
+                        render_watch_folders(ui, cfg, changed);
+                    },
+                );
+            } else {
+                render_session_media(ui, &mut cfg, &mut changed);
+                ui.add_space(7.0);
+                render_ffmpeg(ui, &mut cfg, &mut changed);
+                ui.add_space(7.0);
+                render_watch_folders(ui, &mut cfg, &mut changed);
+            }
         });
 
         if changed {
@@ -1866,23 +2627,22 @@ impl SnapshotApp {
 
     fn ui_retention_tab(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
+        let mut do_cleanup = false;
         let mut cfg = self.shared.lock().unwrap().config.clone();
+        let wide_mode = ui.available_width() >= WIDE_BREAKPOINT;
+        let new_redact_term = &mut self.new_redact_term;
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            section_card(
-                ui,
-                "ARCHIVING & RETENTION LIMITS",
-                None,
-                None,
-                |ui| {
+        let render_retention =
+            |ui: &mut egui::Ui, cfg: &mut AppConfig, changed: &mut bool, cleanup: &mut bool| {
+                section_card(ui, "ARCHIVING & RETENTION LIMITS", None, None, |ui| {
                     egui::Grid::new("retention_grid")
                         .num_columns(3)
-                        .spacing([14.0, 4.0])
+                        .spacing([12.0, 3.0])
                         .show(ui, |ui| {
                             ui.label("Keep latest active (uncompressed) sessions:").on_hover_text(
                                 "Unpinned active sessions beyond this count are archived to archive/*.zip (or deleted if archiving is off).",
                             );
-                            changed |= drag_value_fixed(
+                            *changed |= drag_value_fixed(
                                 ui,
                                 &mut cfg.retention.max_active_sessions,
                                 1..=200,
@@ -1895,7 +2655,7 @@ impl SnapshotApp {
                             ui.label("Archive active sessions older than:").on_hover_text(
                                 "Compress unpinned active sessions older than this many days into archive/*.zip. Set to 0 to disable age-based archiving.",
                             );
-                            changed |= drag_value_fixed(
+                            *changed |= drag_value_fixed(
                                 ui,
                                 &mut cfg.retention.archive_after_days,
                                 0..=365,
@@ -1908,7 +2668,7 @@ impl SnapshotApp {
                             ui.label("Max total sessions kept (active + archived):").on_hover_text(
                                 "Deletes the oldest unpinned sessions once active + archived count exceeds this cap. 0 = unlimited.",
                             );
-                            changed |= drag_value_fixed(
+                            *changed |= drag_value_fixed(
                                 ui,
                                 &mut cfg.retention.max_total_sessions,
                                 0..=1000,
@@ -1921,7 +2681,7 @@ impl SnapshotApp {
                             ui.label("Auto-delete unpinned sessions older than:").on_hover_text(
                                 "Permanently removes unpinned sessions older than this many days. Pinned sessions are never auto-deleted.",
                             );
-                            changed |= drag_value_fixed(
+                            *changed |= drag_value_fixed(
                                 ui,
                                 &mut cfg.retention.delete_after_days,
                                 0..=3650,
@@ -1934,7 +2694,7 @@ impl SnapshotApp {
                             ui.label("Max total disk usage:").on_hover_text(
                                 "Automatically removes the oldest unpinned sessions if total snapshot storage exceeds this cap. 0 = unlimited.",
                             );
-                            changed |= drag_value_fixed(
+                            *changed |= drag_value_fixed(
                                 ui,
                                 &mut cfg.retention.max_disk_mb,
                                 0..=50000,
@@ -1946,7 +2706,7 @@ impl SnapshotApp {
                         });
 
                     ui.add_space(2.0);
-                    changed |= ui
+                    *changed |= ui
                         .checkbox(
                             &mut cfg.retention.auto_archive_overflow,
                             "Auto-archive older sessions to archive/*.zip instead of deleting immediately",
@@ -1956,13 +2716,13 @@ impl SnapshotApp {
                         )
                         .changed();
 
-                    changed |= ui
+                    *changed |= ui
                         .checkbox(
                             &mut cfg.retention.gc_orphan_env_snapshots,
                             "Garbage-collect orphaned env_snapshots automatically",
                         )
                         .on_hover_text(
-                            "Removes deduplicated environment snapshot folders that are no longer referenced by any remaining session.",
+                            "Removes deduplicated environment snapshot files that are no longer referenced by any remaining session.",
                         )
                         .changed();
 
@@ -1975,17 +2735,7 @@ impl SnapshotApp {
                             )
                             .clicked()
                         {
-                            let out = self.output_root();
-                            let state = CollectorState::load(&out);
-                            let rep = apply_retention(&out, &cfg.retention, &state.pinned_sessions);
-                            self.status_toast = format!(
-                                "Cleanup complete: {} archived, {} deleted, {} orphan snapshots removed ({:.2} MB reclaimed).",
-                                rep.archived_count,
-                                rep.deleted_count,
-                                rep.orphan_env_deleted,
-                                rep.reclaimed_bytes as f64 / (1024.0 * 1024.0)
-                            );
-                            self.refresh_sessions();
+                            *cleanup = true;
                         }
                         ui.label(
                             egui::RichText::new("Pinned sessions are always preserved.")
@@ -1993,18 +2743,13 @@ impl SnapshotApp {
                                 .color(TEXT_MUTED),
                         );
                     });
-                },
-            );
+                });
+            };
 
-            ui.add_space(7.0);
-
-            section_card(
-                ui,
-                "PRIVACY & REDACTION",
-                None,
-                None,
-                |ui| {
-                    changed |= ui
+        let render_privacy =
+            |ui: &mut egui::Ui, cfg: &mut AppConfig, new_term: &mut String, changed: &mut bool| {
+                section_card(ui, "PRIVACY & REDACTION", None, None, |ui| {
+                    *changed |= ui
                         .checkbox(
                             &mut cfg.privacy.scrub_usernames,
                             "Scrub local OS username paths (<USER>) in local saved snapshots",
@@ -2023,7 +2768,7 @@ impl SnapshotApp {
                             "Local snapshots retain your OS username in file paths; exported .zip bundles still scrub by default.",
                         );
                     }
-                    changed |= ui
+                    *changed |= ui
                         .checkbox(
                             &mut cfg.export.auto_zip_on_exit,
                             "Automatically create a shareable .zip in exports/ on every game exit",
@@ -2040,17 +2785,16 @@ impl SnapshotApp {
                             .color(TEXT_PRIMARY),
                     )
                     .on_hover_text(
-                        "Any literal string listed below is replaced with [REDACTED] across captured logs and exported bundles.",
+                        "Any literal string listed below is replaced with <REDACTED> across captured logs and exported bundles.",
                     );
 
                     let mut remove_term_idx = None;
-                    for (i, term) in cfg.privacy.extra_redact_terms.iter().enumerate() {
-                        egui::Frame::NONE
-                            .fill(BG_INPUT)
-                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .corner_radius(egui::CornerRadius::same(5))
-                            .inner_margin(egui::Margin::symmetric(10, 3))
-                            .show(ui, |ui| {
+                    if !cfg.privacy.extra_redact_terms.is_empty() {
+                        recessed_list_frame(ui, |ui| {
+                            for (i, term) in cfg.privacy.extra_redact_terms.iter().enumerate() {
+                                if i > 0 {
+                                    ui.separator();
+                                }
                                 hrow_rtl(ui, 24.0, |ui| {
                                     if subtle_danger_button(ui, "Remove")
                                         .on_hover_text("Remove this custom redaction term")
@@ -2069,42 +2813,43 @@ impl SnapshotApp {
                                         },
                                     );
                                 });
-                            });
+                            }
+                        });
+                        ui.add_space(5.0);
                     }
                     if let Some(i) = remove_term_idx {
                         cfg.privacy.extra_redact_terms.remove(i);
-                        changed = true;
+                        *changed = true;
                     }
 
-                    ui.add_space(3.0);
                     ui.horizontal(|ui| {
                         let add_w = 128.0_f32;
                         let gap = ui.spacing().item_spacing.x;
-                        let input_w = (ui.available_width() - add_w - gap).max(160.0);
+                        let input_w = (ui.available_width() - add_w - gap).max(140.0);
                         let term_edit = ui
                             .add(
-                                egui::TextEdit::singleline(&mut self.new_redact_term)
+                                egui::TextEdit::singleline(new_term)
                                     .hint_text("Extra custom text to redact (hostname, handle, token)…")
                                     .desired_width(input_w),
                             )
                             .on_hover_text(
                                 "Enter a custom name, machine hostname, or token to scrub from snapshots, then press Enter or click Add Redact Term.",
                             );
-                        let submit_enter =
-                            term_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let can_add = !self.new_redact_term.trim().is_empty();
+                        let submit_enter = term_edit.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let can_add = !new_term.trim().is_empty();
                         let add_clicked = ui
                             .add_enabled(
                                 can_add,
                                 egui::Button::new("Add Redact Term")
-                                    .min_size(egui::vec2(add_w, 26.0)),
+                                    .min_size(egui::vec2(add_w, 24.0)),
                             )
                             .on_hover_text("Add this string to your custom redaction list")
                             .on_disabled_hover_text("Type a custom term to redact first.")
                             .clicked();
 
                         if (add_clicked || submit_enter) && can_add {
-                            let term = self.new_redact_term.trim().to_string();
+                            let term = new_term.trim().to_string();
                             if !cfg
                                 .privacy
                                 .extra_redact_terms
@@ -2112,15 +2857,49 @@ impl SnapshotApp {
                                 .any(|t| t.eq_ignore_ascii_case(&term))
                             {
                                 cfg.privacy.extra_redact_terms.push(term);
-                                changed = true;
+                                *changed = true;
                             }
-                            self.new_redact_term.clear();
+                            new_term.clear();
                         }
                     });
-                },
-            );
+                });
+            };
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if wide_mode {
+                let mut state = (&mut cfg, &mut changed, &mut do_cleanup, new_redact_term);
+                two_col_layout(
+                    ui,
+                    0.48,
+                    10.0,
+                    &mut state,
+                    |ui, (cfg, changed, cleanup, _)| {
+                        render_retention(ui, cfg, changed, cleanup);
+                    },
+                    |ui, (cfg, changed, _, new_term)| {
+                        render_privacy(ui, cfg, new_term, changed);
+                    },
+                );
+            } else {
+                render_retention(ui, &mut cfg, &mut changed, &mut do_cleanup);
+                ui.add_space(7.0);
+                render_privacy(ui, &mut cfg, new_redact_term, &mut changed);
+            }
         });
 
+        if do_cleanup {
+            let out = self.output_root();
+            let state = CollectorState::load(&out);
+            let rep = apply_retention(&out, &cfg.retention, &state.pinned_sessions);
+            self.status_toast = format!(
+                "Cleanup complete: {} archived, {} deleted, {} orphan snapshots removed ({:.2} MB reclaimed).",
+                rep.archived_count,
+                rep.deleted_count,
+                rep.orphan_env_deleted,
+                rep.reclaimed_bytes as f64 / (1024.0 * 1024.0)
+            );
+            self.refresh_sessions();
+        }
         if changed {
             self.shared.lock().unwrap().config = cfg;
             self.save_config();
@@ -2175,19 +2954,6 @@ impl SnapshotApp {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let has_active = self.has_active_sessions();
-                        let bundle_btn = ui
-                            .add_enabled(has_active, egui::Button::new("Bundle Latest (.zip)"))
-                            .on_hover_text(
-                                "Open the privacy-checked export picker for your latest active session (Ctrl+E)",
-                            )
-                            .on_disabled_hover_text(
-                                "No active sessions yet. Play Starfield or click Collect Now first.",
-                            );
-                        if bundle_btn.clicked() {
-                            self.bundle_latest();
-                        }
-
                         let collect_label = if collecting {
                             "Collecting…"
                         } else {
@@ -2202,6 +2968,22 @@ impl SnapshotApp {
                             .on_disabled_hover_text("A snapshot collection is already in progress.");
                         if collect_btn.clicked() {
                             self.trigger_collect_from_gui(ctx);
+                        }
+
+                        let has_active = self.has_active_sessions();
+                        let bundle_btn = if has_active {
+                            secondary_accent_button(ui, "Bundle Latest (.zip)")
+                        } else {
+                            ui.add_enabled(false, egui::Button::new("Bundle Latest (.zip)"))
+                        }
+                        .on_hover_text(
+                            "Open the privacy-checked export picker for your latest active session (Ctrl+E)",
+                        )
+                        .on_disabled_hover_text(
+                            "No active sessions yet. Play Starfield or click Collect Now first.",
+                        );
+                        if bundle_btn.clicked() {
+                            self.bundle_latest();
                         }
 
                         let is_paused = self.paused.load(Ordering::Relaxed);
@@ -2247,7 +3029,7 @@ impl SnapshotApp {
                         );
                     ui.selectable_value(&mut self.tab, Tab::Setup, "Setup & Paths")
                         .on_hover_text(
-                            "Configure game folders, mod manager, companion processes, and autostart (Ctrl+2)",
+                            "Configure game folders, mod manager, log capture, companion processes, and autostart (Ctrl+2)",
                         );
                     ui.selectable_value(&mut self.tab, Tab::Media, "Media Helper")
                         .on_hover_text(
@@ -2259,6 +3041,7 @@ impl SnapshotApp {
                         );
 
                     let status = self.shared.lock().unwrap().status.clone();
+                    let is_error = matches!(status, WatcherStatus::Error(_));
                     let (dot_color, pill_bg, pill_border, status_text, status_tip, halo) =
                         match &status {
                             WatcherStatus::Idle => (
@@ -2298,13 +3081,13 @@ impl SnapshotApp {
                                 DANGER_SUBTLE_BG,
                                 DANGER_SUBTLE_BORDER,
                                 "Error · Check Setup".to_string(),
-                                "The last collection hit an error. Check Setup & Paths or the status bar below.",
+                                "The last collection failed. Click to open Setup & Paths and review paths or permissions.",
                                 false,
                             ),
                         };
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::Frame::NONE
+                        let pill_resp = egui::Frame::NONE
                             .fill(pill_bg)
                             .stroke(egui::Stroke::new(1.0_f32, pill_border))
                             .corner_radius(egui::CornerRadius::same(12))
@@ -2322,8 +3105,17 @@ impl SnapshotApp {
                                 );
                                 draw_status_dot(ui, dot_color, halo);
                             })
-                            .response
-                            .on_hover_text(status_tip);
+                            .response;
+                        let pill_resp = if is_error {
+                            pill_resp
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        } else {
+                            pill_resp
+                        };
+                        if pill_resp.on_hover_text(status_tip).clicked() && is_error {
+                            self.tab = Tab::Setup;
+                        }
                     });
                 });
             });
@@ -2346,17 +3138,17 @@ impl SnapshotApp {
                     ui.label(
                         egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                             .monospace()
-                            .small()
+                            .size(11.5)
                             .color(TEXT_MUTED),
                     )
                     .on_hover_text(
-                        "Shortcuts: Ctrl+1..4 Tabs | Ctrl+F Filter | Ctrl+Shift+C Collect | Ctrl+E Bundle | Ctrl+O Folder | Ctrl+P Pause | Ctrl+R Refresh",
+                        "Shortcuts: Ctrl+1..4 Tabs | Ctrl+F Filter | Up/Down Select | Enter Open | Ctrl+Shift+C Collect | Ctrl+E Bundle | Ctrl+O Folder | Ctrl+P Pause | Ctrl+R Refresh | Esc Clear/Close",
                     );
 
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(display).small().color(TEXT_MUTED),
+                                egui::RichText::new(display).size(11.5).color(TEXT_MUTED),
                             )
                             .truncate(),
                         )
@@ -2371,12 +3163,109 @@ impl SnapshotApp {
                     .fill(BG_CANVAS)
                     .inner_margin(egui::Margin::same(14)),
             )
-            .show(ctx, |ui| match self.tab {
-                Tab::Sessions => self.ui_sessions_tab(ui, ctx),
-                Tab::Setup => self.ui_setup_tab(ui),
-                Tab::Media => self.ui_media_tab(ui),
-                Tab::Retention => self.ui_retention_tab(ui),
+            .show(ctx, |ui| {
+                let active_error = match &self.shared.lock().unwrap().status {
+                    WatcherStatus::Error(msg) => Some(msg.clone()),
+                    _ => None,
+                };
+                if let Some(err_msg) = active_error {
+                    let mut open_setup = false;
+                    let mut retry_now = false;
+                    let mut dismiss_err = false;
+                    let resp = egui::Frame::NONE
+                        .fill(DANGER_SUBTLE_BG)
+                        .stroke(egui::Stroke::new(1.0_f32, DANGER_SUBTLE_BORDER))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin {
+                            left: 12,
+                            right: 10,
+                            top: 6,
+                            bottom: 6,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            hrow_rtl(ui, 24.0, |ui| {
+                                if ui
+                                    .add_sized([24.0, 22.0], egui::Button::new("×"))
+                                    .on_hover_text("Dismiss error banner")
+                                    .clicked()
+                                {
+                                    dismiss_err = true;
+                                }
+                                if ui
+                                    .add_enabled(!collecting, egui::Button::new("Retry"))
+                                    .on_hover_text("Attempt snapshot collection again (Ctrl+Shift+C)")
+                                    .on_disabled_hover_text("Collection already in progress.")
+                                    .clicked()
+                                {
+                                    retry_now = true;
+                                }
+                                if self.tab != Tab::Setup
+                                    && ui
+                                        .button("Open Setup")
+                                        .on_hover_text("Review Starfield paths and permissions in Setup & Paths (Ctrl+2)")
+                                        .clicked()
+                                {
+                                    open_setup = true;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new("ERROR")
+                                                .monospace()
+                                                .size(11.0)
+                                                .strong()
+                                                .color(ACCENT_RED),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&err_msg)
+                                                    .size(12.0)
+                                                    .color(TEXT_PRIMARY),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&err_msg);
+                                    },
+                                );
+                            });
+                        })
+                        .response;
+
+                    let stripe = egui::Rect::from_min_max(
+                        resp.rect.min + egui::vec2(1.0, 2.0),
+                        egui::pos2(resp.rect.min.x + 4.0, resp.rect.max.y - 2.0),
+                    );
+                    ui.painter()
+                        .rect_filled(stripe, egui::CornerRadius::same(2), ACCENT_RED);
+
+                    if open_setup {
+                        self.tab = Tab::Setup;
+                    }
+                    if retry_now {
+                        self.trigger_collect_from_gui(ctx);
+                    }
+                    if dismiss_err {
+                        let mut st = self.shared.lock().unwrap();
+                        st.status = if self.paused.load(Ordering::Relaxed) {
+                            WatcherStatus::Paused
+                        } else {
+                            WatcherStatus::Idle
+                        };
+                    }
+                    ui.add_space(7.0);
+                }
+
+                match self.tab {
+                    Tab::Sessions => self.ui_sessions_tab(ui, ctx),
+                    Tab::Setup => self.ui_setup_tab(ui),
+                    Tab::Media => self.ui_media_tab(ui),
+                    Tab::Retention => self.ui_retention_tab(ui),
+                }
             });
+
+        let screen = ctx.screen_rect();
 
         // 1. Collect Progress & Verified Completion Modal
         let popup_state = self.shared.lock().unwrap().collect_popup.clone();
@@ -2385,13 +3274,18 @@ impl SnapshotApp {
             let mut close_popup = false;
             let mut bundle_sid: Option<String> = None;
             let mut open_dir: Option<PathBuf> = None;
+            let mut open_setup = false;
+            let mut retry_collect = false;
             let mut toggle_dont_show = false;
 
+            let is_err_modal = matches!(popup_state, CollectPopupState::Finished { ok: false, .. });
             let title = match &popup_state {
                 CollectPopupState::Running => "Collecting Snapshot…",
                 CollectPopupState::Finished { headline, .. } => headline.as_str(),
                 CollectPopupState::Hidden => "",
             };
+            let modal_w = (screen.width() - 48.0).clamp(440.0, 560.0);
+            let inner_w = (modal_w - 36.0).max(400.0);
 
             egui::Window::new(title)
                 .order(egui::Order::Foreground)
@@ -2400,12 +3294,12 @@ impl SnapshotApp {
                 .collapsible(false)
                 .resizable(false)
                 .frame(modal_frame())
-                .min_width(460.0)
-                .max_width(460.0)
+                .min_width(modal_w)
+                .max_width(modal_w)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_width(424.0);
-                    if modal_header(ui, title, None, false)
+                    ui.set_width(inner_w);
+                    if modal_header(ui, title, None, is_err_modal)
                         && matches!(popup_state, CollectPopupState::Finished { .. })
                     {
                         close_popup = true;
@@ -2425,66 +3319,153 @@ impl SnapshotApp {
                             session_dir,
                             ..
                         } => {
-                            let color = if !*ok {
+                            let border_col = if !*ok {
+                                DANGER_SUBTLE_BORDER
+                            } else {
+                                BORDER_SUBTLE
+                            };
+                            let text_col = if !*ok {
                                 ACCENT_RED
                             } else if *skipped {
                                 ACCENT_AMBER
                             } else {
-                                ACCENT_GREEN
+                                TEXT_PRIMARY
                             };
                             egui::Frame::NONE
                                 .fill(BG_INPUT)
-                                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .stroke(egui::Stroke::new(1.0_f32, border_col))
                                 .corner_radius(egui::CornerRadius::same(6))
-                                .inner_margin(egui::Margin::same(10))
+                                .inner_margin(egui::Margin::same(11))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.label(
-                                        egui::RichText::new(details).monospace().color(color),
-                                    );
+                                    if *ok && !*skipped {
+                                        egui::Grid::new("collect_ok_details_grid")
+                                            .num_columns(2)
+                                            .spacing([12.0, 4.0])
+                                            .show(ui, |ui| {
+                                                for line in details.lines() {
+                                                    if let Some((k, v)) = line.split_once(':') {
+                                                        let val = v.trim();
+                                                        ui.label(
+                                                            egui::RichText::new(format!("{}:", k.trim()))
+                                                                .size(12.0)
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                        let val_color = if k.trim() == "Session" {
+                                                            ACCENT_GREEN
+                                                        } else {
+                                                            TEXT_PRIMARY
+                                                        };
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(val)
+                                                                    .monospace()
+                                                                    .size(12.0)
+                                                                    .color(val_color),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(val);
+                                                        ui.end_row();
+                                                    } else if !line.trim().is_empty() {
+                                                        ui.label(
+                                                            egui::RichText::new(line)
+                                                                .monospace()
+                                                                .size(12.0)
+                                                                .color(text_col),
+                                                        );
+                                                        ui.label("");
+                                                        ui.end_row();
+                                                    }
+                                                }
+                                            });
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new(details)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(text_col),
+                                        );
+                                    }
                                 });
-                            ui.add_space(10.0);
 
-                            let mut dont_show =
-                                !self.shared.lock().unwrap().config.watcher.show_collect_popup;
-                            if ui
-                                .checkbox(&mut dont_show, "Don't show this popup again")
-                                .on_hover_text(
-                                    "You can re-enable this popup anytime in Setup & Paths.",
-                                )
-                                .changed()
-                            {
-                                toggle_dont_show = true;
+                            if *ok {
+                                ui.add_space(10.0);
+                                let mut dont_show =
+                                    !self.shared.lock().unwrap().config.watcher.show_collect_popup;
+                                if ui
+                                    .checkbox(&mut dont_show, "Don't show this popup again")
+                                    .on_hover_text(
+                                        "You can re-enable this popup anytime in Setup & Paths.",
+                                    )
+                                    .changed()
+                                {
+                                    toggle_dont_show = true;
+                                }
+                            } else {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Verify your Starfield paths and folder permissions in Setup & Paths, then retry.",
+                                    )
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
+                                );
                             }
+
                             ui.add_space(8.0);
                             ui.separator();
                             ui.add_space(6.0);
                             hrow_rtl(ui, 28.0, |ui| {
-                                if let Some(ref sid) = session_id {
-                                    if primary_button(ui, "Bundle .zip")
-                                        .on_hover_text(
-                                            "Open the privacy-checked export picker for this session",
-                                        )
+                                if !*ok {
+                                    if primary_button(ui, "Open Setup & Paths")
+                                        .on_hover_text("Inspect paths and permissions (Ctrl+2)")
                                         .clicked()
                                     {
-                                        bundle_sid = Some(sid.clone());
+                                        open_setup = true;
                                         close_popup = true;
                                     }
-                                }
-                                if ui
-                                    .button("Close")
-                                    .on_hover_text("Dismiss this summary (Esc)")
-                                    .clicked()
-                                {
-                                    close_popup = true;
-                                }
-                                if let Some(ref sdir) = session_dir {
                                     if ui
-                                        .button("Open Session Folder")
-                                        .on_hover_text(format!("Open {}", sdir.display()))
+                                        .button("Retry Collect")
+                                        .on_hover_text("Attempt snapshot collection again")
                                         .clicked()
                                     {
-                                        open_dir = Some(sdir.clone());
+                                        retry_collect = true;
+                                    }
+                                    if ui
+                                        .button("Close")
+                                        .on_hover_text("Dismiss this error (Esc)")
+                                        .clicked()
+                                    {
+                                        close_popup = true;
+                                    }
+                                } else {
+                                    if let Some(ref sid) = session_id {
+                                        if primary_button(ui, "Bundle .zip")
+                                            .on_hover_text(
+                                                "Open the privacy-checked export picker for this session",
+                                            )
+                                            .clicked()
+                                        {
+                                            bundle_sid = Some(sid.clone());
+                                            close_popup = true;
+                                        }
+                                    }
+                                    if ui
+                                        .button("Close")
+                                        .on_hover_text("Dismiss this summary (Esc)")
+                                        .clicked()
+                                    {
+                                        close_popup = true;
+                                    }
+                                    if let Some(ref sdir) = session_dir {
+                                        if ui
+                                            .button("Open Session Folder")
+                                            .on_hover_text(format!("Open {}", sdir.display()))
+                                            .clicked()
+                                        {
+                                            open_dir = Some(sdir.clone());
+                                        }
                                     }
                                 }
                             });
@@ -2506,7 +3487,12 @@ impl SnapshotApp {
             if let Some(sid) = bundle_sid {
                 self.bundle_session(&sid);
             }
-            if close_popup {
+            if open_setup {
+                self.tab = Tab::Setup;
+            }
+            if retry_collect {
+                self.trigger_collect_from_gui(ctx);
+            } else if close_popup {
                 self.shared.lock().unwrap().collect_popup = CollectPopupState::Hidden;
             }
         }
@@ -2516,6 +3502,10 @@ impl SnapshotApp {
             render_modal_scrim(ctx, "bundle_scrim");
             let mut do_export = false;
             let mut keep_open = true;
+            let modal_w = (screen.width() - 48.0).clamp(540.0, 620.0);
+            let inner_w = (modal_w - 36.0).max(500.0);
+            let media_max_h = (screen.height() - 290.0).clamp(130.0, 240.0);
+            let media_trunc_chars = ((inner_w - 175.0) / 7.2).clamp(44.0, 58.0) as usize;
 
             egui::Window::new(format!("bundle_modal_{}", picker.session_id))
                 .order(egui::Order::Foreground)
@@ -2524,11 +3514,11 @@ impl SnapshotApp {
                 .collapsible(false)
                 .resizable(false)
                 .frame(modal_frame())
-                .min_width(580.0)
-                .max_width(580.0)
+                .min_width(modal_w)
+                .max_width(modal_w)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_width(544.0);
+                    ui.set_width(inner_w);
                     if modal_header(
                         ui,
                         "Export Shareable Bundle",
@@ -2623,70 +3613,94 @@ impl SnapshotApp {
                             .corner_radius(egui::CornerRadius::same(6))
                             .inner_margin(egui::Margin::symmetric(10, 8))
                             .show(ui, |ui| {
-                                egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
-                                    for (item, checked) in &mut picker.media_items {
-                                        hrow_rtl(ui, 24.0, |ui| {
-                                            if ui
-                                                .add_sized([64.0, 22.0], egui::Button::new("Preview"))
-                                                .on_hover_text(format!(
-                                                    "Open {} to inspect it before sharing",
-                                                    item.full_path.display()
-                                                ))
-                                                .clicked()
-                                            {
-                                                let _ = open::that(&item.full_path);
-                                            }
-
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(66.0, 22.0),
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(format_size_mb(
-                                                            item.bytes,
-                                                        ))
-                                                        .monospace()
-                                                        .size(11.5)
-                                                        .color(TEXT_MUTED),
-                                                    )
-                                                    .on_hover_text(format!("{} bytes", item.bytes));
-                                                },
-                                            );
-
-                                            ui.with_layout(
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| {
-                                                    ui.checkbox(
-                                                        checked,
-                                                        egui::RichText::new(middle_truncate(
-                                                            &item.relative_path,
-                                                            44,
-                                                        ))
-                                                        .monospace()
-                                                        .size(12.0)
-                                                        .color(TEXT_PRIMARY),
-                                                    )
+                                egui::ScrollArea::vertical()
+                                    .max_height(media_max_h)
+                                    .show(ui, |ui| {
+                                        for (item, checked) in &mut picker.media_items {
+                                            hrow_rtl(ui, 24.0, |ui| {
+                                                if ui
+                                                    .add_sized([64.0, 22.0], egui::Button::new("Preview"))
                                                     .on_hover_text(format!(
-                                                        "{}\n{}",
-                                                        item.relative_path,
+                                                        "Open {} to inspect it before sharing",
                                                         item.full_path.display()
-                                                    ));
-                                                },
-                                            );
-                                        });
-                                    }
-                                });
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    let _ = open::that(&item.full_path);
+                                                }
+
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(72.0, 22.0),
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(format_size_mb(
+                                                                item.bytes,
+                                                            ))
+                                                            .monospace()
+                                                            .size(11.5)
+                                                            .color(TEXT_MUTED),
+                                                        )
+                                                        .on_hover_text(format!("{} bytes", item.bytes));
+                                                    },
+                                                );
+
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.checkbox(
+                                                            checked,
+                                                            egui::RichText::new(middle_truncate(
+                                                                &item.relative_path,
+                                                                media_trunc_chars,
+                                                            ))
+                                                            .monospace()
+                                                            .size(12.0)
+                                                            .color(TEXT_PRIMARY),
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "{}\n{}",
+                                                            item.relative_path,
+                                                            item.full_path.display()
+                                                        ));
+                                                    },
+                                                );
+                                            });
+                                        }
+                                    });
                             });
                     }
 
                     let selected_count = picker.media_items.iter().filter(|(_, c)| *c).count();
+                    let selected_media_bytes: u64 = picker
+                        .media_items
+                        .iter()
+                        .filter(|(_, c)| *c)
+                        .map(|(item, _)| item.bytes)
+                        .sum();
+                    let bundle_scope_note = if selected_count == 0 {
+                        "Includes logs, env snapshot, Papyrus.0.log & .jsonl telemetry (no media)."
+                            .to_string()
+                    } else {
+                        format!(
+                            "Includes logs, env snapshot, Papyrus.0.log & .jsonl telemetry + {} media ({}).",
+                            selected_count,
+                            format_size_mb(selected_media_bytes)
+                        )
+                    };
                     let cta_label = if selected_count == 0 {
                         "Create Shareable .zip (Logs Only)".to_string()
                     } else {
                         format!("Create Shareable .zip ({} Media)", selected_count)
                     };
 
-                    ui.add_space(10.0);
+                    ui.add_space(7.0);
+                    ui.label(
+                        egui::RichText::new(bundle_scope_note)
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(6.0);
                     hrow_rtl(ui, 28.0, |ui| {
@@ -2722,6 +3736,8 @@ impl SnapshotApp {
             render_modal_scrim(ctx, "delete_scrim");
             let mut confirmed = false;
             let mut cancelled = false;
+            let modal_w = (screen.width() - 48.0).clamp(460.0, 560.0);
+            let inner_w = (modal_w - 36.0).max(420.0);
 
             egui::Window::new("Delete Session Permanently?")
                 .order(egui::Order::Foreground)
@@ -2730,11 +3746,11 @@ impl SnapshotApp {
                 .collapsible(false)
                 .resizable(false)
                 .frame(modal_frame())
-                .min_width(460.0)
-                .max_width(460.0)
+                .min_width(modal_w)
+                .max_width(modal_w)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_width(424.0);
+                    ui.set_width(inner_w);
                     if modal_header(ui, "Delete Session Permanently?", None, true) {
                         cancelled = true;
                     }
@@ -2760,19 +3776,27 @@ impl SnapshotApp {
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(
-                                egui::RichText::new(&confirm.session_id)
-                                    .monospace()
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&confirm.session_id)
+                                        .monospace()
+                                        .size(12.5)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&confirm.session_id);
+                            ui.add_space(3.0);
                             let path_str = confirm.path.display().to_string();
-                            ui.label(
-                                egui::RichText::new(&path_str)
-                                    .monospace()
-                                    .small()
-                                    .color(TEXT_MUTED),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(middle_truncate(&path_str, 68))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                )
+                                .truncate(),
                             )
                             .on_hover_text(&path_str);
                         });

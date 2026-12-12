@@ -113,11 +113,12 @@ pub fn create_shareable_zip_selected(
         zip.start_file(&zip_entry_name, opts)?;
 
         if is_text_file(entry.path()) {
-            let raw = fs::read_to_string(entry.path())?;
+            let bytes = fs::read(entry.path())?;
+            let raw = String::from_utf8_lossy(&bytes);
             let final_text = if scrub_usernames {
                 redact_text(&raw, &privacy).text
             } else {
-                raw
+                raw.into_owned()
             };
             zip.write_all(final_text.as_bytes())?;
         } else {
@@ -134,11 +135,12 @@ pub fn create_shareable_zip_selected(
             .join("env_snapshots")
             .join(format!("env_{}.json", fp));
         if env_snap.exists() {
-            let raw = fs::read_to_string(&env_snap)?;
+            let bytes = fs::read(&env_snap)?;
+            let raw = String::from_utf8_lossy(&bytes);
             let final_text = if scrub_usernames {
                 redact_text(&raw, &privacy).text
             } else {
-                raw
+                raw.into_owned()
             };
             zip.start_file(format!("{}/env_{}.json", session_id, fp), opts)?;
             zip.write_all(final_text.as_bytes())?;

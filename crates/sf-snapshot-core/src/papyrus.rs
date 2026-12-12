@@ -64,9 +64,9 @@ const IGNORED_SCRIPT_WORDS: &[&str] = &[
 ];
 
 pub fn build_papyrus_digest(log_path: &Path, privacy: &PrivacyConfig) -> std::io::Result<PapyrusDigest> {
-    let meta = fs::metadata(log_path)?;
-    let raw = fs::read_to_string(log_path)?;
-    Ok(build_papyrus_digest_from_str(&raw, meta.len(), privacy))
+    let bytes = fs::read(log_path)?;
+    let raw = String::from_utf8_lossy(&bytes);
+    Ok(build_papyrus_digest_from_str(&raw, bytes.len() as u64, privacy))
 }
 
 pub fn build_papyrus_digest_from_str(

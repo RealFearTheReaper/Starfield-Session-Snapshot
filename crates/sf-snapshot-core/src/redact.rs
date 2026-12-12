@@ -30,10 +30,11 @@ fn patterns() -> &'static SecretPatterns {
             Regex::new(r"(?i)Bearer\s+[A-Za-z0-9\-\._~\+\/]+=*").unwrap(),
         ],
         user_paths: vec![
-            Regex::new(r"(?i)([A-Z]:\\Users\\)([^\\\r\n\t /]+)").unwrap(),
-            Regex::new(r"(?i)([A-Z]:/Users/)([^/\r\n\t \\]+)").unwrap(),
-            Regex::new(r"(/home/)([^/\r\n\t \\]+)").unwrap(),
-            Regex::new(r"(/Users/)([^/\r\n\t \\]+)").unwrap(),
+            Regex::new(r#"(?i)([A-Z]:\\\\Users\\\\)([^\\\r\n\t /"']+)"#).unwrap(),
+            Regex::new(r#"(?i)([A-Z]:\\Users\\)([^\\\r\n\t /"']+)"#).unwrap(),
+            Regex::new(r#"(?i)([A-Z]:/Users/)([^/\r\n\t \\"']+)"#).unwrap(),
+            Regex::new(r#"(/home/)([^/\r\n\t \\"']+)"#).unwrap(),
+            Regex::new(r#"(/Users/)([^/\r\n\t \\"']+)"#).unwrap(),
         ],
     })
 }
@@ -71,8 +72,10 @@ pub fn redact_text(input: &str, privacy: &PrivacyConfig) -> RedactionResult {
             let trimmed = user.trim();
             if trimmed.len() >= 3 {
                 // Only scrub standalone path/home occurrences to avoid corrupting unrelated words
+                let json_win_seg = format!("\\\\{}\\\\", trimmed);
                 let win_seg = format!("\\{}\\", trimmed);
                 let unix_seg = format!("/{}/", trimmed);
+                out = out.replace(&json_win_seg, "\\\\<USER>\\\\");
                 out = out.replace(&win_seg, "\\<USER>\\");
                 out = out.replace(&unix_seg, "/<USER>/");
             }

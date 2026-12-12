@@ -313,134 +313,152 @@ fn make_session(
 }
 
 fn fixture_sessions() -> Vec<SessionRecord> {
-    vec![
+    let mut sessions = vec![
         make_session(
-            "session_2026-12-09_224108_darkstar_overhaul_ctd",
+            "session_2026-12-12_224108_darkstar_overhaul_shattered_space_ctd_audit",
             false,
             true,
-            155_872_460,
-            (2026, 12, 9, 22, 41, 8),
+            248_512_910,
+            (2026, 12, 12, 22, 41, 8),
             2,
             142,
         ),
         make_session(
-            "session_2026-12-09_191522_new_atlantis_shipbuilder",
+            "session_2026-12-12_191522_new_atlantis_shipbuilder_runtime_inspector",
             false,
             false,
             13_463_715,
-            (2026, 12, 9, 19, 15, 22),
+            (2026, 12, 12, 19, 15, 22),
             0,
             17,
         ),
         make_session(
-            "session_2026-12-08_231045_akila_city_sfse_plugins_audit",
+            "session_2026-12-11_231045_akila_city_sfse_plugins_full_papyrus_capture",
             false,
             true,
-            4_320_133,
-            (2026, 12, 8, 23, 10, 45),
+            52_320_133,
+            (2026, 12, 11, 23, 10, 45),
             1,
-            1084,
+            2484,
         ),
         make_session(
-            "session_2026-12-08_174402_neon_core_vendor_loop_test",
+            "session_2026-12-11_174402_neon_core_vendor_loop_test",
             false,
             false,
             1_101_004,
-            (2026, 12, 8, 17, 44, 2),
+            (2026, 12, 11, 17, 44, 2),
             0,
             3,
         ),
         make_session(
-            "session_2026-12-07_213319_shattered_space_dazra_benchmark",
+            "session_2026-12-10_213319_shattered_space_dazra_benchmark",
             false,
             false,
             28_730_982,
-            (2026, 12, 7, 21, 33, 19),
+            (2026, 12, 10, 21, 33, 19),
             0,
             0,
         ),
         make_session(
-            "session_2026-12-07_141205_cydonia_outpost_cargo_links",
+            "session_2026-12-10_141205_cydonia_outpost_cargo_links",
             false,
             false,
             398_458,
-            (2026, 12, 7, 14, 12, 5),
+            (2026, 12, 10, 14, 12, 5),
             4,
             56,
         ),
-        make_session(
-            "session_2026-12-06_205541_vectera_prologue_clean_profile",
-            false,
-            false,
-            845_414,
-            (2026, 12, 6, 20, 55, 41),
-            0,
-            0,
-        ),
-        make_session(
-            "session_2026-12-05_234011_jemison_orbit_space_combat_hud",
-            false,
-            false,
-            9_122_611,
-            (2026, 12, 5, 23, 40, 11),
-            1,
-            29,
-        ),
-        make_session(
-            "session_2026-12-05_110234_creation_kit_esm_hot_reload",
-            false,
-            false,
-            2_516_582,
-            (2026, 12, 5, 11, 2, 34),
-            0,
-            8,
-        ),
-        make_session(
-            "session_2026-12-04_182950_paradiso_lighting_lut_pass",
-            false,
-            false,
-            6_417_285,
-            (2026, 12, 4, 18, 29, 50),
-            0,
-            0,
-        ),
-        make_session(
-            "session_2026-12-03_220817_serpentis_system_boarding_loop",
-            true,
-            true,
-            3_145_728,
-            (2026, 12, 3, 22, 8, 17),
-            0,
-            0,
-        ),
-        make_session(
-            "session_2026-12-02_194503_starborn_temple_papyrus_trace",
-            true,
-            false,
-            1_782_579,
-            (2026, 12, 2, 19, 45, 3),
-            0,
-            0,
-        ),
-        make_session(
-            "session_2026-11-30_161244_vortex_deployment_baseline_check",
-            true,
-            false,
-            512_000,
-            (2026, 11, 30, 16, 12, 44),
-            0,
-            0,
-        ),
-        make_session(
-            "session_2026-11-28_211900_first_launch_vanilla_reference",
-            true,
-            false,
-            409_600,
-            (2026, 11, 28, 21, 19, 0),
-            0,
-            0,
-        ),
-    ]
+    ];
+
+    // Populate 48 more realistic sessions (54 total) to stress dense-list scrolling & tabular alignment
+    let scenarios = [
+        "vectera_prologue_clean_profile",
+        "jemison_orbit_space_combat_hud_telemetry",
+        "creation_kit_esm_hot_reload_verification",
+        "paradiso_lighting_lut_pass_ultra",
+        "serpentis_system_boarding_loop_stress",
+        "starborn_temple_papyrus_trace_long",
+        "vortex_deployment_baseline_check",
+        "hopetown_shipyard_interior_cell_walk",
+    ];
+    for idx in 0..48_u32 {
+        let day = 9_u32.saturating_sub(idx / 6).max(1);
+        let hour = (22 - (idx % 6) * 3) % 24;
+        let min = (idx * 7) % 60;
+        let sec = (idx * 13) % 60;
+        let archived = idx >= 18;
+        let pinned = idx % 11 == 0;
+        let crashes = if idx % 9 == 0 { 1 + (idx as usize % 3) } else { 0 };
+        let papyrus = if idx % 4 == 0 { (idx as usize + 1) * 19 } else { 0 };
+        let bytes = if archived {
+            420_000 + u64::from(idx) * 95_123
+        } else {
+            950_000 + u64::from(idx) * 1_412_345
+        };
+        let slug = scenarios[idx as usize % scenarios.len()];
+        let sid = format!(
+            "session_2026-11-{:02}_{:02}{:02}{:02}_{}_{:02}",
+            day, hour, min, sec, slug, idx + 1
+        );
+        sessions.push(make_session(
+            &sid,
+            archived,
+            pinned,
+            bytes,
+            (2026, 11, day, hour, min, sec),
+            crashes,
+            papyrus,
+        ));
+    }
+    sessions
+}
+
+fn fixture_session_telemetry(sessions: &[SessionRecord]) -> HashMap<String, SessionTelemetryMeta> {
+    let mut map = HashMap::new();
+    for (idx, rec) in sessions.iter().enumerate() {
+        if rec.archived {
+            continue;
+        }
+        let meta = match idx {
+            0 => SessionTelemetryMeta {
+                papyrus_full_log: true,
+                papyrus_full_bytes: 18_420_112,
+                jsonl_files: vec![
+                    "sfse_logs/RuntimeInspector_20261212_224108.jsonl".to_string(),
+                    "sfse_data_logs/DarkStar/telemetry_events.jsonl".to_string(),
+                ],
+                truncation_notes: Vec::new(),
+            },
+            1 => SessionTelemetryMeta {
+                papyrus_full_log: true,
+                papyrus_full_bytes: 3_112_960,
+                jsonl_files: vec![
+                    "sfse_logs/RuntimeInspector_20261212_191522.jsonl".to_string(),
+                ],
+                truncation_notes: Vec::new(),
+            },
+            2 => SessionTelemetryMeta {
+                papyrus_full_log: true,
+                papyrus_full_bytes: 52_428_110,
+                jsonl_files: vec![
+                    "sfse_logs/RuntimeInspector_20261211_231045.jsonl".to_string(),
+                ],
+                truncation_notes: vec![
+                    "Papyrus.0.log exceeded 50 MB safety cap (64812032 bytes); kept newest line-aligned 52428110 bytes"
+                        .to_string(),
+                ],
+            },
+            _ if idx % 3 == 0 => SessionTelemetryMeta {
+                papyrus_full_log: true,
+                papyrus_full_bytes: 1_240_000,
+                jsonl_files: Vec::new(),
+                truncation_notes: Vec::new(),
+            },
+            _ => SessionTelemetryMeta::default(),
+        };
+        map.insert(rec.session_id.clone(), meta);
+    }
+    map
 }
 
 fn build_fixture_app(tab: Tab, sessions: Vec<SessionRecord>, cfg: AppConfig) -> SnapshotApp {
@@ -452,8 +470,11 @@ fn build_fixture_app(tab: Tab, sessions: Vec<SessionRecord>, cfg: AppConfig) -> 
     shared_state.last_message = if sessions.is_empty() {
         "Ready — watching for Starfield.exe (poll 5s)".to_string()
     } else {
-        "Captured session_2026-12-09_224108_darkstar_overhaul_ctd (crashes: 2, papyrus errors: 142)".to_string()
+        "Captured session_2026-12-12_224108_darkstar_overhaul_shattered_space_ctd_audit (crashes: 2, papyrus: 142, full Papyrus + 2 .jsonl)".to_string()
     };
+
+    let session_telemetry = fixture_session_telemetry(&sessions);
+    let selected_session_id = sessions.first().map(|s| s.session_id.clone());
 
     SnapshotApp {
         shared: Arc::new(Mutex::new(shared_state)),
@@ -462,6 +483,8 @@ fn build_fixture_app(tab: Tab, sessions: Vec<SessionRecord>, cfg: AppConfig) -> 
         tab,
         discovered: fixture_discovered(),
         sessions,
+        session_telemetry,
+        selected_session_id,
         session_filter: String::new(),
         zip_scrub_usernames: cfg.export.zip_scrub_usernames_default,
         new_watched_proc: String::new(),
@@ -475,28 +498,29 @@ fn build_fixture_app(tab: Tab, sessions: Vec<SessionRecord>, cfg: AppConfig) -> 
 fn fixture_bundle_picker() -> BundlePickerState {
     let base = fixture_output_root()
         .join("sessions")
-        .join("session_2026-12-09_224108_darkstar_overhaul_ctd");
+        .join("session_2026-12-12_224108_darkstar_overhaul_shattered_space_ctd_audit");
     let item = |rel: &str, bytes: u64| SessionMediaItem {
         relative_path: rel.to_string(),
         full_path: base.join(rel.replace('/', "\\")),
         bytes,
     };
     BundlePickerState {
-        session_id: "session_2026-12-09_224108_darkstar_overhaul_ctd".to_string(),
+        session_id: "session_2026-12-12_224108_darkstar_overhaul_shattered_space_ctd_audit"
+            .to_string(),
         media_items: vec![
-            (item("media/Starfield_2026-12-09_22-14-03_new_atlantis_ctd.png", 4_312_884), true),
-            (item("media/Starfield_2026-12-09_22-38-51_load_order_menu.png", 3_108_412), true),
-            (item("media/Starfield_2026-12-09_22-40-59_freeze_frame.jpg", 1_450_220), false),
-            (item("media/Starfield_Replay_2026-12-09_22-41-05_720p_slice.mp4", 7_864_320), false),
+            (item("media/Starfield_2026-12-12_22-14-03_new_atlantis_ctd.png", 4_312_884), true),
+            (item("media/Starfield_2026-12-12_22-38-51_load_order_menu.png", 3_108_412), true),
+            (item("media/Starfield_2026-12-12_22-40-59_freeze_frame.jpg", 1_450_220), false),
+            (item("media/Starfield_Replay_2026-12-12_22-41-05_720p_slice.mp4", 7_864_320), false),
             (item("media/Starfield_Desktop_HUD_Overlay_Debug_Capture_01.png", 2_691_072), false),
-            (item("media/Starfield_2026-12-09_22-41-07_crash_dialog.png", 984_512), false),
+            (item("media/Starfield_2026-12-12_22-41-07_crash_dialog.png", 984_512), false),
         ],
         scrub_usernames: true,
     }
 }
 
 fn fixture_delete_confirm() -> DeleteConfirmState {
-    let sid = "session_2026-12-09_224108_darkstar_overhaul_ctd";
+    let sid = "session_2026-12-12_224108_darkstar_overhaul_shattered_space_ctd_audit";
     DeleteConfirmState {
         session_id: sid.to_string(),
         path: fixture_output_root().join("sessions").join(sid),
@@ -556,33 +580,88 @@ fn ui_audit_capture_all_views() {
 
     let cfg = fixture_config();
     let dense = fixture_sessions();
+    assert!(dense.len() >= 50, "expected dense fixture with >= 50 sessions");
 
-    let mut app_dense = build_fixture_app(Tab::Sessions, dense.clone(), cfg.clone());
-    verify_and_maybe_save(&renderer, "sessions_dense_standard", 960, 680, &mut app_dense, out_ref);
+    let viewports: &[(&str, u32, u32)] = &[
+        ("compact", 720, 540),
+        ("standard", 960, 680),
+        ("wide", 1280, 800),
+    ];
 
-    let mut app_empty = build_fixture_app(Tab::Sessions, Vec::new(), cfg.clone());
-    verify_and_maybe_save(&renderer, "sessions_empty_standard", 960, 680, &mut app_empty, out_ref);
+    for &(tag, w, h) in viewports {
+        let mut app_dense = build_fixture_app(Tab::Sessions, dense.clone(), cfg.clone());
+        verify_and_maybe_save(&renderer, &format!("sessions_dense_{tag}"), w, h, &mut app_dense, out_ref);
 
-    let mut app_compact = build_fixture_app(Tab::Sessions, dense.clone(), cfg.clone());
-    verify_and_maybe_save(&renderer, "sessions_compact", 720, 540, &mut app_compact, out_ref);
+        let mut app_empty = build_fixture_app(Tab::Sessions, Vec::new(), cfg.clone());
+        verify_and_maybe_save(&renderer, &format!("sessions_empty_{tag}"), w, h, &mut app_empty, out_ref);
 
-    let mut app_setup_std = build_fixture_app(Tab::Setup, dense.clone(), cfg.clone());
-    verify_and_maybe_save(&renderer, "setup_standard", 960, 680, &mut app_setup_std, out_ref);
+        let mut app_err = build_fixture_app(Tab::Sessions, dense.clone(), cfg.clone());
+        app_err.zip_scrub_usernames = false;
+        {
+            let mut st = app_err.shared.lock().unwrap();
+            st.status = WatcherStatus::Error(
+                "Collection failed: Access denied reading Documents\\My Games\\Starfield\\StarfieldCustom.ini"
+                    .to_string(),
+            );
+            st.last_message =
+                "Collection failed: Access denied reading StarfieldCustom.ini".to_string();
+        }
+        verify_and_maybe_save(&renderer, &format!("sessions_error_warn_{tag}"), w, h, &mut app_err, out_ref);
 
-    let mut app_setup_cmp = build_fixture_app(Tab::Setup, dense.clone(), cfg.clone());
-    verify_and_maybe_save(&renderer, "setup_compact", 720, 540, &mut app_setup_cmp, out_ref);
+        let mut app_setup = build_fixture_app(Tab::Setup, dense.clone(), cfg.clone());
+        verify_and_maybe_save(&renderer, &format!("setup_{tag}"), w, h, &mut app_setup, out_ref);
 
-    let mut app_media = build_fixture_app(Tab::Media, dense.clone(), cfg.clone());
-    verify_and_maybe_save(&renderer, "media_standard", 960, 680, &mut app_media, out_ref);
+        let mut app_media = build_fixture_app(Tab::Media, dense.clone(), cfg.clone());
+        verify_and_maybe_save(&renderer, &format!("media_{tag}"), w, h, &mut app_media, out_ref);
 
-    let mut app_retention = build_fixture_app(Tab::Retention, dense.clone(), cfg.clone());
-    verify_and_maybe_save(&renderer, "retention_standard", 960, 680, &mut app_retention, out_ref);
+        let mut app_retention = build_fixture_app(Tab::Retention, dense.clone(), cfg.clone());
+        verify_and_maybe_save(&renderer, &format!("retention_{tag}"), w, h, &mut app_retention, out_ref);
+    }
 
-    let mut app_bundle = build_fixture_app(Tab::Sessions, dense.clone(), cfg.clone());
-    app_bundle.bundle_picker = Some(fixture_bundle_picker());
-    verify_and_maybe_save(&renderer, "modal_bundle_picker", 960, 680, &mut app_bundle, out_ref);
+    // Active game-running watcher state
+    let mut app_running = build_fixture_app(Tab::Sessions, dense.clone(), cfg.clone());
+    app_running.shared.lock().unwrap().status = WatcherStatus::GameRunning {
+        pid: 18492,
+        started_utc: Utc.with_ymd_and_hms(2026, 12, 12, 21, 15, 0).unwrap(),
+    };
+    verify_and_maybe_save(&renderer, "sessions_game_running_standard", 960, 680, &mut app_running, out_ref);
 
-    let mut app_delete = build_fixture_app(Tab::Sessions, dense, cfg);
-    app_delete.delete_confirm = Some(fixture_delete_confirm());
-    verify_and_maybe_save(&renderer, "modal_delete_confirm", 960, 680, &mut app_delete, out_ref);
+    // Modals at compact (720x540), standard (960x680), and wide (1280x800)
+    for &(tag, w, h) in &[("compact", 720, 540), ("standard", 960, 680), ("wide", 1280, 800)] {
+        let mut app_bundle = build_fixture_app(Tab::Sessions, dense.clone(), cfg.clone());
+        app_bundle.bundle_picker = Some(fixture_bundle_picker());
+        verify_and_maybe_save(&renderer, &format!("modal_bundle_picker_{tag}"), w, h, &mut app_bundle, out_ref);
+    }
+
+    for &(tag, w, h) in &[("compact", 720, 540), ("standard", 960, 680)] {
+        let mut app_delete = build_fixture_app(Tab::Sessions, dense.clone(), cfg.clone());
+        app_delete.delete_confirm = Some(fixture_delete_confirm());
+        verify_and_maybe_save(&renderer, &format!("modal_delete_confirm_{tag}"), w, h, &mut app_delete, out_ref);
+    }
+
+    let mut app_collect_ok = build_fixture_app(Tab::Sessions, dense.clone(), cfg.clone());
+    app_collect_ok.shared.lock().unwrap().collect_popup = CollectPopupState::Finished {
+        ok: true,
+        skipped: false,
+        headline: "Snapshot Verified & Saved".to_string(),
+        details: "Session: session_2026-12-12_224108_darkstar_overhaul_shattered_space_ctd_audit\nEnv Fingerprint: a8c3f19b\nCrash Logs: 2 | Papyrus Errors: 142 | Media: 4\nFull Papyrus.0.log: Captured | Telemetry (.jsonl): 2".to_string(),
+        session_id: Some("session_2026-12-12_224108_darkstar_overhaul_shattered_space_ctd_audit".to_string()),
+        session_dir: Some(
+            fixture_output_root()
+                .join("sessions")
+                .join("session_2026-12-12_224108_darkstar_overhaul_shattered_space_ctd_audit"),
+        ),
+    };
+    verify_and_maybe_save(&renderer, "modal_collect_ok_standard", 960, 680, &mut app_collect_ok, out_ref);
+
+    let mut app_collect_err = build_fixture_app(Tab::Sessions, dense, cfg);
+    app_collect_err.shared.lock().unwrap().collect_popup = CollectPopupState::Finished {
+        ok: false,
+        skipped: false,
+        headline: "Snapshot Failed".to_string(),
+        details: "Collection failed: Access denied reading Documents\\My Games\\Starfield\\StarfieldCustom.ini".to_string(),
+        session_id: None,
+        session_dir: None,
+    };
+    verify_and_maybe_save(&renderer, "modal_collect_err_standard", 960, 680, &mut app_collect_err, out_ref);
 }

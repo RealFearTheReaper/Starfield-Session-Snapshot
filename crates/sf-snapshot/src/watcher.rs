@@ -4,7 +4,7 @@ use sf_snapshot_core::collector::{run_collection, CollectOutcome, CollectRequest
 use sf_snapshot_core::config::AppConfig;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -154,6 +154,57 @@ pub fn snapshot_watched_processes(sys: &System, names: &[String]) -> BTreeMap<St
     states
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SessionTelemetryMeta {
+    pub papyrus_full_log: bool,
+    pub papyrus_full_bytes: u64,
+    pub jsonl_files: Vec<String>,
+    pub truncation_notes: Vec<String>,
+}
+
+pub fn read_session_telemetry(session_dir: &Path) -> SessionTelemetryMeta {
+    let manifest_path = session_dir.join("MANIFEST.json");
+    let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+        return SessionTelemetryMeta::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return SessionTelemetryMeta::default();
+    };
+
+    let mut meta = SessionTelemetryMeta {
+        papyrus_full_log: val
+            .get("papyrus_full_log_captured")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        ..Default::default()
+    };
+
+    if let Some(files) = val.get("files").and_then(|v| v.as_array()) {
+        for f in files {
+            let Some(rel) = f.get("relative_path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if rel.eq_ignore_ascii_case("logs/Papyrus.0.log") {
+                meta.papyrus_full_log = true;
+                meta.papyrus_full_bytes = f.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+            }
+            if rel.to_ascii_lowercase().ends_with(".jsonl") {
+                meta.jsonl_files.push(rel.to_string());
+            }
+        }
+    }
+
+    if let Some(notes) = val.get("truncation_notes").and_then(|v| v.as_array()) {
+        for n in notes {
+            if let Some(text) = n.get("note").and_then(|v| v.as_str()) {
+                meta.truncation_notes.push(text.to_string());
+            }
+        }
+    }
+
+    meta
+}
+
 pub fn trigger_manual_collection(
     shared: &Arc<Mutex<SharedWatcherState>>,
     force: bool,
@@ -203,17 +254,39 @@ pub fn trigger_manual_collection(
                 }
             } else {
                 let sid = outcome.session_id.clone().unwrap_or_else(|| "session".to_string());
+                let telem = outcome
+                    .session_dir
+                    .as_deref()
+                    .map(read_session_telemetry)
+                    .unwrap_or_default();
+                let pap_full_label = if telem.papyrus_full_log {
+                    if telem.truncation_notes.iter().any(|n| n.contains("Papyrus.0.log")) {
+                        "Captured (50 MB tail)"
+                    } else {
+                        "Captured"
+                    }
+                } else {
+                    "Digest only"
+                };
                 let details = format!(
-                    "Session: {}\nEnv Fingerprint: {}\nCrash Logs: {} | Papyrus Errors: {} | Media: {}",
+                    "Session: {}\nEnv Fingerprint: {}\nCrash Logs: {} | Papyrus Errors: {} | Media: {}\nFull Papyrus.0.log: {} | Telemetry (.jsonl): {}",
                     sid,
                     outcome.env_fingerprint.as_deref().unwrap_or("unknown"),
                     outcome.crash_count,
                     outcome.papyrus_errors,
-                    outcome.media_count
+                    outcome.media_count,
+                    pap_full_label,
+                    telem.jsonl_files.len()
                 );
+                let extra_tag = match (telem.papyrus_full_log, telem.jsonl_files.len()) {
+                    (true, j) if j > 0 => format!(", full Papyrus + {} .jsonl", j),
+                    (true, _) => ", full Papyrus".to_string(),
+                    (false, j) if j > 0 => format!(", {} .jsonl", j),
+                    _ => String::new(),
+                };
                 st.push_log(format!(
-                    "Collected {} (crashes: {}, papyrus errors: {}, media: {})",
-                    sid, outcome.crash_count, outcome.papyrus_errors, outcome.media_count
+                    "Collected {} (crashes: {}, papyrus: {}, media: {}{})",
+                    sid, outcome.crash_count, outcome.papyrus_errors, outcome.media_count, extra_tag
                 ));
                 if st.config.watcher.show_collect_popup {
                     st.collect_popup = CollectPopupState::Finished {
@@ -325,12 +398,24 @@ pub fn spawn_watcher_thread(
                                     .unwrap_or_else(|| "Skipped (no new log changes).".to_string()),
                             );
                         } else {
+                            let telem = outcome
+                                .session_dir
+                                .as_deref()
+                                .map(read_session_telemetry)
+                                .unwrap_or_default();
+                            let extra_tag = match (telem.papyrus_full_log, telem.jsonl_files.len()) {
+                                (true, j) if j > 0 => format!(", full Papyrus + {} .jsonl", j),
+                                (true, _) => ", full Papyrus".to_string(),
+                                (false, j) if j > 0 => format!(", {} .jsonl", j),
+                                _ => String::new(),
+                            };
                             st.push_log(format!(
-                                "Captured {} (crashes: {}, papyrus errors: {}, media: {})",
+                                "Captured {} (crashes: {}, papyrus: {}, media: {}{})",
                                 outcome.session_id.as_deref().unwrap_or("session"),
                                 outcome.crash_count,
                                 outcome.papyrus_errors,
-                                outcome.media_count
+                                outcome.media_count,
+                                extra_tag
                             ));
                         }
                     }

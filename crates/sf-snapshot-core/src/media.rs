@@ -212,21 +212,22 @@ pub fn collect_session_media(
             let src_display = scrub_path_display(&p.to_string_lossy(), scrub_usernames);
             let mtime_str = mtime_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
-            if kind == "screenshot" && cfg.copy_screenshots {
-                if fs::create_dir_all(&media_out).is_ok() {
-                    let dest = media_out.join(&file_name);
-                    if fs::copy(&p, &dest).is_ok() {
-                        attachments.push(MediaAttachment {
-                            kind: kind.to_string(),
-                            file_name: file_name.clone(),
-                            stored_relative_path: Some(format!("media/{}", file_name)),
-                            source_path: src_display,
-                            bytes,
-                            mtime_utc: mtime_str,
-                            mode: "copied".to_string(),
-                        });
-                        continue;
-                    }
+            if kind == "screenshot"
+                && cfg.copy_screenshots
+                && fs::create_dir_all(&media_out).is_ok()
+            {
+                let dest = media_out.join(&file_name);
+                if fs::copy(&p, &dest).is_ok() {
+                    attachments.push(MediaAttachment {
+                        kind: kind.to_string(),
+                        file_name: file_name.clone(),
+                        stored_relative_path: Some(format!("media/{}", file_name)),
+                        source_path: src_display,
+                        bytes,
+                        mtime_utc: mtime_str,
+                        mode: "copied".to_string(),
+                    });
+                    continue;
                 }
             }
 
@@ -256,21 +257,19 @@ pub fn collect_session_media(
                         }
                     }
                 }
-                if bytes <= max_copy_bytes {
-                    if fs::create_dir_all(&media_out).is_ok() {
-                        let dest = media_out.join(&file_name);
-                        if fs::copy(&p, &dest).is_ok() {
-                            attachments.push(MediaAttachment {
-                                kind: kind.to_string(),
-                                file_name: file_name.clone(),
-                                stored_relative_path: Some(format!("media/{}", file_name)),
-                                source_path: src_display,
-                                bytes,
-                                mtime_utc: mtime_str,
-                                mode: "copied".to_string(),
-                            });
-                            continue;
-                        }
+                if bytes <= max_copy_bytes && fs::create_dir_all(&media_out).is_ok() {
+                    let dest = media_out.join(&file_name);
+                    if fs::copy(&p, &dest).is_ok() {
+                        attachments.push(MediaAttachment {
+                            kind: kind.to_string(),
+                            file_name: file_name.clone(),
+                            stored_relative_path: Some(format!("media/{}", file_name)),
+                            source_path: src_display,
+                            bytes,
+                            mtime_utc: mtime_str,
+                            mode: "copied".to_string(),
+                        });
+                        continue;
                     }
                 }
             }

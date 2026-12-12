@@ -84,22 +84,13 @@ impl Default for WatcherConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrivacyConfig {
     /// Opt-in for local saved snapshots (default false; exported .zip bundles have their own default-on setting).
     pub scrub_usernames: bool,
     /// Optional additional strings to redact from collected text.
     pub extra_redact_terms: Vec<String>,
-}
-
-impl Default for PrivacyConfig {
-    fn default() -> Self {
-        Self {
-            scrub_usernames: false,
-            extra_redact_terms: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,11 +186,17 @@ impl Default for RetentionConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub schema_version: u32,
     pub first_run_completed: bool,
+    #[serde(default = "default_true")]
+    pub capture_full_papyrus_log: bool,
     pub paths: PathsConfig,
     pub mod_manager: ModManagerConfig,
     pub watcher: WatcherConfig,
@@ -214,6 +211,7 @@ impl Default for AppConfig {
         Self {
             schema_version: 1,
             first_run_completed: false,
+            capture_full_papyrus_log: true,
             paths: PathsConfig::default(),
             mod_manager: ModManagerConfig::default(),
             watcher: WatcherConfig::default(),

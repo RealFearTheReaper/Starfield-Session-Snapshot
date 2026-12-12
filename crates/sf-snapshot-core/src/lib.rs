@@ -160,12 +160,14 @@ stack:
         let mut pinned = BTreeSet::new();
         pinned.insert("session_2026-01-01_100000".to_string());
 
-        let mut rcfg = config::RetentionConfig::default();
-        rcfg.max_active_sessions = 1;
-        rcfg.archive_after_days = 0;
-        rcfg.auto_archive_overflow = true;
-        rcfg.delete_after_days = 0;
-        rcfg.max_total_sessions = 3;
+        let rcfg = config::RetentionConfig {
+            max_active_sessions: 1,
+            archive_after_days: 0,
+            auto_archive_overflow: true,
+            delete_after_days: 0,
+            max_total_sessions: 3,
+            ..Default::default()
+        };
 
         let rep = retention::apply_retention(out_root, &rcfg, &pinned);
         assert_eq!(rep.archived_count, 1); // 2026-01-02 archived; 2026-01-01 pinned & untouched; 2026-01-03 kept active
@@ -676,5 +678,279 @@ stack:
             assert!(!sdir.join("game_root_logs/sfae.log").exists());
             assert!(sdir.join("sfse_data_logs/RecentPlugin.log").is_file());
         }
+    }
+
+    #[test]
+    fn test_legacy_config_without_capture_full_papyrus_log_defaults_true() {
+        let legacy_toml = r#"
+schema_version = 1
+first_run_completed = true
+
+[paths]
+extra_crash_dirs = []
+
+[mod_manager]
+kind = "auto"
+
+[watcher]
+poll_seconds = 5
+show_collect_popup = true
+
+[privacy]
+scrub_usernames = false
+extra_redact_terms = []
+
+[export]
+auto_zip_on_exit = false
+zip_include_media_default = false
+zip_scrub_usernames_default = true
+"#;
+        let parsed: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert!(parsed.capture_full_papyrus_log);
+
+        // Verify explicit false persists across save/load
+        let tmp = tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let mut cfg = parsed;
+        cfg.capture_full_papyrus_log = false;
+        cfg.save(&cfg_path).unwrap();
+        let reloaded = AppConfig::load_or_default(&cfg_path).unwrap();
+        assert!(!reloaded.capture_full_papyrus_log);
+    }
+
+    #[test]
+    fn test_full_papyrus_log_capture_redaction_zip_and_opt_out() {
+        use std::io::Read;
+
+        let tmp = tempdir().unwrap();
+        let game_root = tmp.path().join("Game");
+        let docs_root = tmp.path().join("Docs");
+        let out_root_on = tmp.path().join("OutOn");
+        let out_root_off = tmp.path().join("OutOff");
+
+        fs::create_dir_all(game_root.join("Data")).unwrap();
+        fs::create_dir_all(docs_root.join("Logs/Script")).unwrap();
+        fs::write(
+            docs_root.join("StarfieldCustom.ini"),
+            "[Papyrus]\nbEnableLogging=1\n",
+        )
+        .unwrap();
+
+        // Construct a >300 KB Papyrus.0.log with early sentinel, secret token, user path, and tail sentinel
+        let mut papyrus_body = String::with_capacity(360_000);
+        papyrus_body.push_str(
+            "[12/12/2026 - 04:00:00PM] PAPYRUS_HEAD_SENTINEL api_key = sk-1234567890abcdefghij1234\n",
+        );
+        papyrus_body.push_str(
+            "[12/12/2026 - 04:00:01PM] Path: C:\\Users\\StarbornAlice\\Documents\\My Games\\Starfield\\Data\n",
+        );
+        papyrus_body.push_str(
+            "[12/12/2026 - 04:00:02PM] error: Sample error in TestQuest.psc\n",
+        );
+        for i in 0..3_200_u32 {
+            papyrus_body.push_str(&format!(
+                "[12/12/2026 - 04:05:{:02}PM] Info: Telemetry line {:05} padding_payload_for_300kb_full_capture_check_0123456789\n",
+                i % 60,
+                i
+            ));
+        }
+        papyrus_body.push_str("[12/12/2026 - 04:59:59PM] PAPYRUS_TAIL_SENTINEL\n");
+        assert!(papyrus_body.len() > 300_000);
+
+        fs::write(docs_root.join("Logs/Script/Papyrus.0.log"), &papyrus_body).unwrap();
+
+        // Case 1: capture_full_papyrus_log = true (default)
+        let cfg_on = base_test_cfg(&game_root, &docs_root, &out_root_on);
+        assert!(cfg_on.capture_full_papyrus_log);
+        let req = collector::CollectRequest {
+            trigger_source: "unit_test".to_string(),
+            session_start_utc: Some(Utc::now() - chrono::Duration::minutes(1)),
+            watched_process_states: Default::default(),
+            force: true,
+        };
+        let outcome_on = collector::run_collection(&cfg_on, &req).unwrap();
+        let sdir_on = outcome_on.session_dir.unwrap();
+        let sid_on = outcome_on.session_id.unwrap();
+
+        assert!(sdir_on.join("papyrus_digest.md").is_file());
+        let raw_copy_path = sdir_on.join("logs/Papyrus.0.log");
+        assert!(raw_copy_path.is_file());
+
+        let copied = fs::read_to_string(&raw_copy_path).unwrap();
+        assert!(copied.len() > 300_000, "expected full >300 KB Papyrus copy, got {} bytes", copied.len());
+        assert!(copied.contains("PAPYRUS_HEAD_SENTINEL"));
+        assert!(copied.contains("PAPYRUS_TAIL_SENTINEL"));
+        assert!(!copied.contains("[TRUNCATED:"));
+        assert!(copied.contains("<REDACTED>"));
+        assert!(!copied.contains("sk-1234567890abcdefghij1234"));
+
+        let manifest_on: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(sdir_on.join("MANIFEST.json")).unwrap()).unwrap();
+        assert_eq!(manifest_on["papyrus_full_log_captured"].as_bool(), Some(true));
+        assert!(manifest_on["truncation_notes"].as_array().unwrap().is_empty());
+        assert!(manifest_on["files"].as_array().unwrap().iter().any(|f| {
+            f["relative_path"].as_str() == Some("logs/Papyrus.0.log")
+                && f["redacted"].as_bool() == Some(true)
+        }));
+
+        // Verify .zip export includes logs/Papyrus.0.log with username scrubbing applied
+        let zip_path = out_root_on.join("exports").join("papyrus_check.zip");
+        bundle::create_shareable_zip(&out_root_on, &sid_on, &zip_path, false, true).unwrap();
+        let mut archive = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
+        let entry_name = format!("{}/logs/Papyrus.0.log", sid_on);
+        let mut zipped_log = String::new();
+        archive.by_name(&entry_name).unwrap().read_to_string(&mut zipped_log).unwrap();
+        assert!(zipped_log.len() > 300_000);
+        assert!(zipped_log.contains("PAPYRUS_HEAD_SENTINEL"));
+        assert!(zipped_log.contains("PAPYRUS_TAIL_SENTINEL"));
+        assert!(!zipped_log.contains("sk-1234567890abcdefghij1234"));
+        assert!(zipped_log.contains("C:\\Users\\<USER>\\Documents"));
+        assert!(!zipped_log.contains("StarbornAlice"));
+
+        // Case 2: capture_full_papyrus_log = false omits logs/Papyrus.0.log while keeping digest
+        let mut cfg_off = base_test_cfg(&game_root, &docs_root, &out_root_off);
+        cfg_off.capture_full_papyrus_log = false;
+        let outcome_off = collector::run_collection(&cfg_off, &req).unwrap();
+        let sdir_off = outcome_off.session_dir.unwrap();
+
+        assert!(sdir_off.join("papyrus_digest.md").is_file());
+        assert!(!sdir_off.join("logs/Papyrus.0.log").exists());
+        let manifest_off: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(sdir_off.join("MANIFEST.json")).unwrap()).unwrap();
+        assert_eq!(manifest_off["papyrus_full_log_captured"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn test_runtime_inspector_jsonl_intact_capture_redaction_and_zip() {
+        use std::io::Read;
+
+        let tmp = tempdir().unwrap();
+        let game_root = tmp.path().join("Game");
+        let docs_root = tmp.path().join("Docs");
+        let out_root = tmp.path().join("Out");
+
+        fs::create_dir_all(game_root.join("Data")).unwrap();
+        fs::create_dir_all(docs_root.join("SFSE/Logs")).unwrap();
+
+        let now = Utc::now();
+        let line_count: usize = 2_400;
+        let mut jsonl_body = String::with_capacity(380_000);
+        for i in 0..line_count {
+            let line = match i {
+                0 => "{\"seq\":0,\"tag\":\"JSONL_HEAD_SENTINEL\",\"token\":\"sk-9876543210zyxwvutsrq9876\",\"path\":\"C:\\\\Users\\\\StarbornAlice\\\\Documents\\\\Starfield\"}\n".to_string(),
+                1 => "{\"seq\":1,\"alt_path\":\"C:/Users/StarbornAlice\",\"ok\":true}\n".to_string(),
+                n if n == line_count - 1 => format!(
+                    "{{\"seq\":{},\"tag\":\"JSONL_TAIL_SENTINEL\",\"form\":\"0x00012345\",\"detail\":\"final_record_intact\"}}\n",
+                    n
+                ),
+                n => format!(
+                    "{{\"seq\":{},\"event\":\"actor_value_sample\",\"form\":\"0x{:08X}\",\"payload\":\"runtime_inspector_structured_telemetry_record_0123456789abcdef\"}}\n",
+                    n, n
+                ),
+            };
+            jsonl_body.push_str(&line);
+        }
+        assert!(jsonl_body.len() > 300_000);
+
+        let fresh_name = "RuntimeInspector_20261212_163000.jsonl";
+        let stale_name = "RuntimeInspector_20261201_000000.jsonl";
+        write_with_mtime(&docs_root.join("SFSE/Logs").join(fresh_name), &jsonl_body, now);
+        write_with_mtime(
+            &docs_root.join("SFSE/Logs").join(stale_name),
+            "{\"seq\":0,\"stale\":true}\n",
+            now - chrono::Duration::hours(48),
+        );
+
+        let cfg = base_test_cfg(&game_root, &docs_root, &out_root);
+        let req = collector::CollectRequest {
+            trigger_source: "unit_test".to_string(),
+            session_start_utc: Some(now - chrono::Duration::minutes(1)),
+            watched_process_states: Default::default(),
+            force: true,
+        };
+
+        let outcome = collector::run_collection(&cfg, &req).unwrap();
+        let sdir = outcome.session_dir.unwrap();
+        let sid = outcome.session_id.unwrap();
+
+        let captured_path = sdir.join("sfse_logs").join(fresh_name);
+        assert!(captured_path.is_file());
+        assert!(!sdir.join("sfse_logs").join(stale_name).exists());
+
+        let captured = fs::read_to_string(&captured_path).unwrap();
+        assert!(captured.len() > 300_000, "expected intact >300 KB JSONL, got {} bytes", captured.len());
+        assert!(!captured.contains("[TRUNCATED:"));
+        assert!(captured.contains("JSONL_HEAD_SENTINEL"));
+        assert!(captured.contains("JSONL_TAIL_SENTINEL"));
+        assert!(captured.contains("<REDACTED>"));
+        assert!(!captured.contains("sk-9876543210zyxwvutsrq9876"));
+
+        let captured_lines: Vec<&str> = captured.lines().collect();
+        assert_eq!(captured_lines.len(), line_count);
+        for (idx, line) in captured_lines.iter().enumerate() {
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("Invalid JSON on captured line {idx}: {e}"));
+            assert_eq!(parsed["seq"].as_u64(), Some(idx as u64));
+        }
+
+        // Verify .zip export includes intact JSONL and keeps every JSON line valid after username scrubbing
+        let zip_path = out_root.join("exports").join("jsonl_check.zip");
+        bundle::create_shareable_zip(&out_root, &sid, &zip_path, false, true).unwrap();
+        let mut archive = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
+        let entry_name = format!("{}/sfse_logs/{}", sid, fresh_name);
+        let mut zipped_jsonl = String::new();
+        archive.by_name(&entry_name).unwrap().read_to_string(&mut zipped_jsonl).unwrap();
+
+        assert!(zipped_jsonl.len() > 300_000);
+        assert!(!zipped_jsonl.contains("StarbornAlice"));
+        assert!(!zipped_jsonl.contains("sk-9876543210zyxwvutsrq9876"));
+        let zipped_lines: Vec<&str> = zipped_jsonl.lines().collect();
+        assert_eq!(zipped_lines.len(), line_count);
+        for (idx, line) in zipped_lines.iter().enumerate() {
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("Invalid JSON on zipped line {idx}: {e}"));
+            assert_eq!(parsed["seq"].as_u64(), Some(idx as u64));
+        }
+        let first_obj: serde_json::Value = serde_json::from_str(zipped_lines[0]).unwrap();
+        assert_eq!(first_obj["token"].as_str(), Some("<REDACTED>"));
+        assert_eq!(first_obj["path"].as_str(), Some("C:\\Users\\<USER>\\Documents\\Starfield"));
+        let second_obj: serde_json::Value = serde_json::from_str(zipped_lines[1]).unwrap();
+        assert_eq!(second_obj["alt_path"].as_str(), Some("C:/Users/<USER>"));
+    }
+
+    #[test]
+    fn test_line_aligned_tail_never_slices_jsonl_or_crlf_lines() {
+        let tmp = tempdir().unwrap();
+        let p = tmp.path().join("telemetry.jsonl");
+        let mut body = String::new();
+        for i in 0..40_u32 {
+            body.push_str(&format!("{{\"seq\":{},\"msg\":\"record_{:02}\"}}\r\n", i, i));
+        }
+        fs::write(&p, &body).unwrap();
+
+        // Cap below total length to force line-aligned tail truncation
+        let cap: u64 = 200;
+        let tail = collector::read_line_aligned_tail_utf8(&p, cap).unwrap();
+        assert!(tail.truncated);
+        assert_eq!(tail.original_bytes, body.len() as u64);
+        assert!(tail.kept_bytes > 0 && tail.kept_bytes <= cap);
+        assert!(!tail.text.starts_with('\r') && !tail.text.starts_with('\n'));
+
+        let lines: Vec<&str> = tail.text.lines().collect();
+        assert!(!lines.is_empty());
+        let last: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+        assert_eq!(last["seq"].as_u64(), Some(39));
+        for (idx, line) in lines.iter().enumerate() {
+            serde_json::from_str::<serde_json::Value>(line)
+                .unwrap_or_else(|e| panic!("Truncated JSONL line {idx} is invalid JSON: {e} ({line})"));
+        }
+
+        // Exact newline boundary check: 3 lines of 10 bytes each ("012345678\n")
+        let p_exact = tmp.path().join("exact.log");
+        fs::write(&p_exact, "012345678\n112345678\n212345678\n").unwrap();
+        let exact_tail = collector::read_line_aligned_tail_utf8(&p_exact, 20).unwrap();
+        assert!(exact_tail.truncated);
+        assert_eq!(exact_tail.text, "112345678\n212345678\n");
+        assert_eq!(exact_tail.kept_bytes, 20);
     }
 }

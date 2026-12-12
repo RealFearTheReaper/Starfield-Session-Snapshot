@@ -2,6 +2,19 @@
 
 All notable changes to Starfield Session Snapshot are documented in this file.
 
+## [v0.2.1] - 2026-12-12
+
+### Added
+- **Full `Papyrus.0.log` Capture (`sf-snapshot-core`, `sf-snapshot`):** Added `capture_full_papyrus_log` (default `true`, backward-compatible with existing `config.toml` files) and a **Setup & Paths** toggle (`Capture full Papyrus.0.log (alongside digest)`). Fresh logs are copied to `logs/Papyrus.0.log` alongside `papyrus_digest.md` with a line-aligned `50 MB` safety cap, manifest truncation notes, always-on secret redaction, and `.zip` export inclusion.
+- **Intact Structured `.jsonl` Telemetry Capture (`sf-snapshot-core`):** Structured `.jsonl` logs under `SFSE\Logs\` (including `RuntimeInspector_*.jsonl`) and plugin/mod log folders now bypass the `256 KB` text tail cap, using a line-boundary-safe `16 MB` ceiling with always-on secret redaction, JSON-safe username scrubbing during `.zip` export, and full bundle inclusion.
+- **Session Telemetry Indicators & Wide Desktop Inspector (`sf-snapshot`):** Added quiet session-card indicators (`Full Papyrus`, `.jsonl` file counts, and `Capped` notices), watcher completion summaries for full Papyrus and `.jsonl` telemetry, a wide-window (`>= 1060px`) **Session Inspector** side pane, and `Up`/`Down`/`Enter`/`Esc` keyboard navigation in **Sessions**.
+
+### Changed
+- **Responsive Multi-Viewport Desktop Layouts (`sf-snapshot`):** Upgraded **Setup & Paths**, **Media Helper**, and **Storage & Privacy** to balanced 2-column desktop layouts at wide widths (`1280x800`), flattened nested list-item boxes into unified recessed lists, anchored **Collect Now** and **Bundle Latest (.zip)** cleanly in the top bar, switched numeric controls to monospace tabular numerals, and raised status-bar typography to `11.5px`.
+
+### Fixed
+- **Actionable Error Recovery & Modal Polish (`sf-snapshot`):** Added an inline error banner with **Open Setup**, **Retry**, and **Dismiss** controls (plus a clickable `Error · Check Setup` status pill) when collection fails, added recovery actions to the **Snapshot Failed** modal without allowing error suppression, eliminated mid-date session ID wrapping in confirmation/summary modals, hid the empty-state filter bar, tightened `720x540` vertical spacing so **Log Capture** renders unclipped, and fixed the custom redaction tooltip placeholder (`<REDACTED>`).
+
 ## [v0.2.0] - 2026-12-10
 
 ### Added

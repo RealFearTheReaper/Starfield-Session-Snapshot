@@ -21,6 +21,8 @@ use thiserror::Error;
 use walkdir::WalkDir;
 
 const LOG_TAIL_CAP_BYTES: u64 = 262_144;
+const PAPYRUS_FULL_CAP_BYTES: u64 = 50 * 1024 * 1024;
+const JSONL_CAP_BYTES: u64 = 16 * 1024 * 1024;
 const SFSE_TEXT_EXTS: &[&str] = &["log", "txt", "json", "jsonl", "md", "csv"];
 const SFSE_DATA_PLUGIN_EXTS: &[&str] = &["log", "txt", "jsonl"];
 const SFSE_DATA_PLUGIN_LOGS_SUBDIR_EXTS: &[&str] = &["log", "txt", "jsonl", "json", "md", "csv"];
@@ -100,6 +102,17 @@ struct ManifestFileEntry {
     bytes: u64,
     redacted: bool,
     source_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncation_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TruncationNoteEntry {
+    relative_path: String,
+    original_bytes: u64,
+    kept_bytes: u64,
+    cap_bytes: u64,
+    note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +139,65 @@ fn read_tail_utf8(path: &Path, max_bytes: u64) -> std::io::Result<String> {
         f.read_to_end(&mut buf)?;
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LineAlignedTail {
+    pub text: String,
+    pub truncated: bool,
+    pub original_bytes: u64,
+    pub kept_bytes: u64,
+}
+
+pub(crate) fn read_line_aligned_tail_utf8(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<LineAlignedTail> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    if max_bytes == 0 || len <= max_bytes {
+        let mut buf = Vec::with_capacity(len as usize);
+        f.read_to_end(&mut buf)?;
+        return Ok(LineAlignedTail {
+            text: String::from_utf8_lossy(&buf).into_owned(),
+            truncated: false,
+            original_bytes: len,
+            kept_bytes: len,
+        });
+    }
+
+    // Read max_bytes + 1 bytes from (len - max_bytes - 1) so the leading byte tells us
+    // whether offset (len - max_bytes) already lands cleanly after a newline.
+    let start = len - max_bytes - 1;
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity((max_bytes + 1) as usize);
+    f.read_to_end(&mut buf)?;
+
+    let window_max = (max_bytes as usize).saturating_add(1);
+    let tail_window: &[u8] = if buf.len() > window_max {
+        &buf[buf.len() - window_max..]
+    } else {
+        &buf
+    };
+
+    let aligned_slice: &[u8] = if tail_window.first() == Some(&b'\n') {
+        &tail_window[1..]
+    } else if let Some(rel_nl) = tail_window
+        .get(1..)
+        .and_then(|s| s.iter().position(|&b| b == b'\n'))
+    {
+        &tail_window[1 + rel_nl + 1..]
+    } else {
+        // A single unbroken line exceeded max_bytes; never slice mid-line or mid-JSON object.
+        &[]
+    };
+
+    Ok(LineAlignedTail {
+        text: String::from_utf8_lossy(aligned_slice).into_owned(),
+        truncated: true,
+        original_bytes: len,
+        kept_bytes: aligned_slice.len() as u64,
+    })
 }
 
 fn wait_files_settled(paths: &[PathBuf], settle_secs: u64, max_wait_secs: u64) {
@@ -207,6 +279,10 @@ fn is_crash_filename(path: &Path) -> bool {
         .contains("crash")
 }
 
+fn is_crash_log_file(path: &Path) -> bool {
+    is_crash_filename(path) && has_ext_in(path, &["log", "txt"])
+}
+
 fn is_fresh(mt: Option<DateTime<Utc>>, anchor: Option<DateTime<Utc>>) -> bool {
     match (mt, anchor) {
         (Some(m), Some(a)) => m >= a,
@@ -267,6 +343,13 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
 
     // Resolve log paths (checking MO2 overwrite first if a fresher log exists there)
     let docs_root = env.docs_root.clone();
+    let mut log_roots: Vec<PathBuf> = Vec::new();
+    let mut seen_log_roots: BTreeSet<PathBuf> = BTreeSet::new();
+    for root in layout.extra_log_roots.iter().chain(docs_root.iter()) {
+        if root.exists() && seen_log_roots.insert(canonical_or_self(root)) {
+            log_roots.push(root.clone());
+        }
+    }
     let pick_freshest = |rel: &str| -> Option<PathBuf> {
         let mut cands = Vec::new();
         for extra in &layout.extra_log_roots {
@@ -320,7 +403,7 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
         "SFSE/sfse_loader.log",
     ]);
 
-    // Wait for game log handles to settle
+    // Wait for game log handles to settle (including recent structured JSONL telemetry)
     let mut wait_targets = Vec::new();
     if let Some(ref p) = papyrus_log_path {
         if p.exists() {
@@ -332,6 +415,28 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
             wait_targets.push(p.clone());
         }
     }
+    let settle_jsonl_cutoff = Utc::now() - Duration::hours(24);
+    let mut recent_sfse_jsonl: Vec<PathBuf> = Vec::new();
+    for root in &log_roots {
+        let logs_dir = root.join("SFSE").join("Logs");
+        if !logs_dir.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(&logs_dir).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.into_path();
+            if has_ext_in(&p, &["jsonl"])
+                && mtime_utc(&p).is_some_and(|mt| mt >= settle_jsonl_cutoff)
+            {
+                recent_sfse_jsonl.push(p);
+            }
+        }
+    }
+    recent_sfse_jsonl.sort();
+    recent_sfse_jsonl.dedup();
+    wait_targets.extend(recent_sfse_jsonl.iter().cloned());
     wait_files_settled(
         &wait_targets,
         cfg.watcher.settle_seconds,
@@ -430,6 +535,15 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
             fp_parts.push(format!("CRASH|{}|{}|{}", name, meta.len(), mt));
         }
     }
+    for jl in &recent_sfse_jsonl {
+        if mtime_utc(jl).is_some_and(|mt| mt >= session_cutoff_utc) {
+            if let Ok(meta) = fs::metadata(jl) {
+                let name = jl.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let mt = mtime_utc(jl).map(|d| d.to_rfc3339()).unwrap_or_default();
+                fp_parts.push(format!("JSONL|{}|{}|{}", name, meta.len(), mt));
+            }
+        }
+    }
     let session_fingerprint = sha256_hex(&fp_parts.join(";"));
 
     if !req.force && state.last_session_fingerprint.as_deref() == Some(&session_fingerprint) {
@@ -475,16 +589,19 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
     fs::create_dir_all(&session_dir)?;
 
     let mut manifest_files: Vec<ManifestFileEntry> = Vec::new();
+    let mut truncation_notes: Vec<TruncationNoteEntry> = Vec::new();
     let mut skipped_stale: Vec<SkippedStaleEntry> = Vec::new();
     let mut missing_paths: Vec<String> = Vec::new();
+    let mut captured_jsonl_files: Vec<String> = Vec::new();
     let mut redacted_count = usize::from(env_info.redacted_ini);
 
     let scrub = cfg.privacy.scrub_usernames;
-    let record_file = |manifest_files: &mut Vec<ManifestFileEntry>,
-                       redacted_count: &mut usize,
-                       rel: &str,
-                       src: &str,
-                       redacted: bool| {
+    let record_file_with_note = |manifest_files: &mut Vec<ManifestFileEntry>,
+                                 redacted_count: &mut usize,
+                                 rel: &str,
+                                 src: &str,
+                                 redacted: bool,
+                                 truncation_note: Option<String>| {
         let full = session_dir.join(rel);
         let bytes = fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
         if redacted {
@@ -495,7 +612,15 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
             bytes,
             redacted,
             source_path: scrub_path_display(src, scrub),
+            truncation_note,
         });
+    };
+    let record_file = |manifest_files: &mut Vec<ManifestFileEntry>,
+                       redacted_count: &mut usize,
+                       rel: &str,
+                       src: &str,
+                       redacted: bool| {
+        record_file_with_note(manifest_files, redacted_count, rel, src, redacted, None);
     };
 
     // Save env_diff.json
@@ -555,9 +680,10 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
             })
         });
 
-    // Papyrus digest (guarded against disabled logging & stale logs)
+    // Papyrus digest & optional full raw Papyrus.0.log (guarded against disabled logging & stale logs)
     let mut papyrus_status = "missing".to_string();
-        let mut papyrus_errors = 0usize;
+    let mut papyrus_errors = 0usize;
+    let mut papyrus_full_log_captured = false;
     let mut papyrus_summary_line = "- Papyrus: Papyrus.0.log not found".to_string();
 
     if let Some(ref plog) = papyrus_log_path {
@@ -610,6 +736,51 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
                 fs::write(session_dir.join("papyrus_digest.md"), md)?;
                 record_file(&mut manifest_files, &mut redacted_count, "papyrus_digest.md", &plog.to_string_lossy(), digest.redacted);
 
+                if cfg.capture_full_papyrus_log {
+                    let tail = read_line_aligned_tail_utf8(plog, PAPYRUS_FULL_CAP_BYTES)?;
+                    let san = redact_text(&tail.text, &cfg.privacy);
+                    let rel = "logs/Papyrus.0.log";
+                    let dest = session_dir.join(rel);
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&dest, &san.text)?;
+                    let trunc_note = if tail.truncated {
+                        let note = format!(
+                            "Papyrus.0.log exceeded {} MB safety cap ({} bytes); kept newest line-aligned {} bytes",
+                            PAPYRUS_FULL_CAP_BYTES / (1024 * 1024),
+                            tail.original_bytes,
+                            tail.kept_bytes
+                        );
+                        truncation_notes.push(TruncationNoteEntry {
+                            relative_path: rel.to_string(),
+                            original_bytes: tail.original_bytes,
+                            kept_bytes: tail.kept_bytes,
+                            cap_bytes: PAPYRUS_FULL_CAP_BYTES,
+                            note: note.clone(),
+                        });
+                        Some(note)
+                    } else {
+                        None
+                    };
+                    record_file_with_note(
+                        &mut manifest_files,
+                        &mut redacted_count,
+                        rel,
+                        &plog.to_string_lossy(),
+                        san.redacted,
+                        trunc_note,
+                    );
+                    papyrus_full_log_captured = true;
+                    if tail.truncated {
+                        papyrus_summary_line.push_str(
+                            " | full log: logs/Papyrus.0.log (truncated to 50 MB line-aligned tail)",
+                        );
+                    } else {
+                        papyrus_summary_line.push_str(" | full log: logs/Papyrus.0.log");
+                    }
+                }
+
                 if !recent_crash_logs.is_empty() || digest.stack_dump_count > 0 {
                     let tail = read_tail_utf8(plog, 262_144)?;
                     let san = redact_text(&tail, &cfg.privacy);
@@ -622,34 +793,55 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
         }
     }
 
-    // Collect deduplicated log roots (MO2 overwrite / extra roots first, then docs_root)
-    let mut log_roots: Vec<PathBuf> = Vec::new();
-    let mut seen_log_roots: BTreeSet<PathBuf> = BTreeSet::new();
-    for root in layout.extra_log_roots.iter().chain(docs_root.iter()) {
-        if root.exists() && seen_log_roots.insert(canonical_or_self(root)) {
-            log_roots.push(root.clone());
-        }
-    }
-
     let copy_redacted_log = |manifest_files: &mut Vec<ManifestFileEntry>,
+                             truncation_notes: &mut Vec<TruncationNoteEntry>,
+                             captured_jsonl: &mut Vec<String>,
                              redacted_count: &mut usize,
                              src: &Path,
                              rel_dest: &str|
      -> std::io::Result<String> {
-        let raw = read_tail_utf8(src, LOG_TAIL_CAP_BYTES)?;
+        let is_jsonl = has_ext_in(src, &["jsonl"]);
+        let (raw, trunc_note) = if is_jsonl {
+            let tail = read_line_aligned_tail_utf8(src, JSONL_CAP_BYTES)?;
+            let note = if tail.truncated {
+                let msg = format!(
+                    "Structured JSONL log exceeded {} MB safety cap ({} bytes); kept newest line-aligned {} bytes",
+                    JSONL_CAP_BYTES / (1024 * 1024),
+                    tail.original_bytes,
+                    tail.kept_bytes
+                );
+                truncation_notes.push(TruncationNoteEntry {
+                    relative_path: rel_dest.replace('\\', "/"),
+                    original_bytes: tail.original_bytes,
+                    kept_bytes: tail.kept_bytes,
+                    cap_bytes: JSONL_CAP_BYTES,
+                    note: msg.clone(),
+                });
+                Some(msg)
+            } else {
+                None
+            };
+            (tail.text, note)
+        } else {
+            (read_tail_utf8(src, LOG_TAIL_CAP_BYTES)?, None)
+        };
         let san = redact_text(&raw, &cfg.privacy);
         let dest = session_dir.join(rel_dest);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::write(&dest, &san.text)?;
-        record_file(
+        record_file_with_note(
             manifest_files,
             redacted_count,
             rel_dest,
             &src.to_string_lossy(),
             san.redacted,
+            trunc_note,
         );
+        if is_jsonl {
+            captured_jsonl.push(rel_dest.replace('\\', "/"));
+        }
         Ok(san.text)
     };
 
@@ -665,7 +857,14 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
                 .unwrap_or("sfse.log")
                 .to_string();
             let rel = format!("sfse_logs/{}", fname);
-            if let Ok(san_text) = copy_redacted_log(&mut manifest_files, &mut redacted_count, p, &rel) {
+            if let Ok(san_text) = copy_redacted_log(
+                &mut manifest_files,
+                &mut truncation_notes,
+                &mut captured_jsonl_files,
+                &mut redacted_count,
+                p,
+                &rel,
+            ) {
                 copied_sfse_rel.insert(fname.to_ascii_lowercase());
                 let errs = extract_sfse_loader_errors(&san_text);
                 sfse_loader_summary = Some((fname, errs));
@@ -685,7 +884,16 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
                 let mt = mtime_utc(p);
                 if is_fresh(mt, freshness_anchor) {
                     let rel = format!("sfse_logs/{}", fname);
-                    if copy_redacted_log(&mut manifest_files, &mut redacted_count, p, &rel).is_ok() {
+                    if copy_redacted_log(
+                        &mut manifest_files,
+                        &mut truncation_notes,
+                        &mut captured_jsonl_files,
+                        &mut redacted_count,
+                        p,
+                        &rel,
+                    )
+                    .is_ok()
+                    {
                         copied_sfse_rel.insert(key);
                     }
                 } else if let Some(m) = mt {
@@ -714,7 +922,7 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
             .collect();
         files.sort();
         for sf in files {
-            if is_crash_filename(&sf) {
+            if is_crash_log_file(&sf) {
                 continue;
             }
             let Ok(rel_sub) = sf.strip_prefix(&logs_dir) else {
@@ -749,7 +957,16 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
                 continue;
             }
             let rel = format!("sfse_logs/{}", rel_sub_str);
-            if copy_redacted_log(&mut manifest_files, &mut redacted_count, &sf, &rel).is_ok() {
+            if copy_redacted_log(
+                &mut manifest_files,
+                &mut truncation_notes,
+                &mut captured_jsonl_files,
+                &mut redacted_count,
+                &sf,
+                &rel,
+            )
+            .is_ok()
+            {
                 copied_sfse_rel.insert(rel_key);
             }
         }
@@ -770,7 +987,7 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
                 .collect();
             files.sort();
             for sf in files {
-                if is_crash_filename(&sf) || !has_ext_in(&sf, SFSE_TEXT_EXTS) {
+                if is_crash_log_file(&sf) || !has_ext_in(&sf, SFSE_TEXT_EXTS) {
                     continue;
                 }
                 let Some(fname) = sf.file_name().and_then(|n| n.to_str()) else {
@@ -792,7 +1009,16 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
                     continue;
                 }
                 let rel = format!("sfse_logs/{}", fname);
-                if copy_redacted_log(&mut manifest_files, &mut redacted_count, &sf, &rel).is_ok() {
+                if copy_redacted_log(
+                    &mut manifest_files,
+                    &mut truncation_notes,
+                    &mut captured_jsonl_files,
+                    &mut redacted_count,
+                    &sf,
+                    &rel,
+                )
+                .is_ok()
+                {
                     copied_sfse_rel.insert(rel_key);
                 }
             }
@@ -815,7 +1041,7 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
             .collect();
         files.sort();
         for sf in files {
-            if is_crash_filename(&sf) {
+            if is_crash_log_file(&sf) {
                 continue;
             }
             let Ok(rel_sub) = sf.strip_prefix(&plugins_dir) else {
@@ -838,7 +1064,16 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
                 continue;
             }
             let rel = format!("sfse_data_logs/{}", rel_sub_str);
-            if copy_redacted_log(&mut manifest_files, &mut redacted_count, &sf, &rel).is_ok() {
+            if copy_redacted_log(
+                &mut manifest_files,
+                &mut truncation_notes,
+                &mut captured_jsonl_files,
+                &mut redacted_count,
+                &sf,
+                &rel,
+            )
+            .is_ok()
+            {
                 copied_data_plugin_rel.insert(rel_key);
             }
         }
@@ -862,7 +1097,14 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
                         continue;
                     };
                     let rel = format!("game_root_logs/{}", fname);
-                    let _ = copy_redacted_log(&mut manifest_files, &mut redacted_count, &gf, &rel);
+                    let _ = copy_redacted_log(
+                        &mut manifest_files,
+                        &mut truncation_notes,
+                        &mut captured_jsonl_files,
+                        &mut redacted_count,
+                        &gf,
+                        &rel,
+                    );
                 }
             }
         }
@@ -926,7 +1168,16 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
                     if copied_mod_log_rel.contains(&rel_key) {
                         continue;
                     }
-                    if copy_redacted_log(&mut manifest_files, &mut redacted_count, &lf, &rel).is_ok() {
+                    if copy_redacted_log(
+                        &mut manifest_files,
+                        &mut truncation_notes,
+                        &mut captured_jsonl_files,
+                        &mut redacted_count,
+                        &lf,
+                        &rel,
+                    )
+                    .is_ok()
+                    {
                         copied_mod_log_rel.insert(rel_key);
                     }
                 }
@@ -966,7 +1217,16 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
                     continue;
                 }
                 let rel = format!("papyrus_user_logs/{}", fname);
-                if copy_redacted_log(&mut manifest_files, &mut redacted_count, &uf, &rel).is_ok() {
+                if copy_redacted_log(
+                    &mut manifest_files,
+                    &mut truncation_notes,
+                    &mut captured_jsonl_files,
+                    &mut redacted_count,
+                    &uf,
+                    &rel,
+                )
+                .is_ok()
+                {
                     copied_papyrus_user.insert(key);
                 }
             }
@@ -978,6 +1238,8 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
         if is_fresh(mtime_utc(&ch_path), freshness_anchor) {
             let _ = copy_redacted_log(
                 &mut manifest_files,
+                &mut truncation_notes,
+                &mut captured_jsonl_files,
                 &mut redacted_count,
                 &ch_path,
                 "misc_logs/StarfieldConsoleHistory.log",
@@ -1106,6 +1368,26 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
         }
     }
     summary_lines.push(papyrus_summary_line);
+    if !captured_jsonl_files.is_empty() {
+        let preview: Vec<&str> = captured_jsonl_files.iter().take(5).map(|s| s.as_str()).collect();
+        let more = if captured_jsonl_files.len() > 5 {
+            format!(" (+{} more)", captured_jsonl_files.len() - 5)
+        } else {
+            String::new()
+        };
+        summary_lines.push(format!(
+            "- Structured telemetry (.jsonl): {} file(s) ({}{})",
+            captured_jsonl_files.len(),
+            preview.join(", "),
+            more
+        ));
+    }
+    if !truncation_notes.is_empty() {
+        summary_lines.push(format!(
+            "- Truncated large logs: {} (see MANIFEST.json truncation_notes)",
+            truncation_notes.len()
+        ));
+    }
     summary_lines.push(format!("- Associated media items: {}", media_attachments.len()));
     if !skipped_stale.is_empty() {
         summary_lines.push(format!(
@@ -1165,9 +1447,11 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
         "papyrus_errors": papyrus_errors,
         "papyrus_logging_enabled": papyrus_logging_enabled,
         "papyrus_status": papyrus_status,
+        "papyrus_full_log_captured": papyrus_full_log_captured,
         "watched_processes": req.watched_process_states,
         "media": media_attachments,
         "files": manifest_files,
+        "truncation_notes": truncation_notes,
         "skipped_stale_files": skipped_stale,
         "missing_paths": missing_paths,
     });
