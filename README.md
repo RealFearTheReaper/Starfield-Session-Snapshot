@@ -1,26 +1,31 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/workflow-dark.svg">
+  <img alt="Starfield Session Snapshot automatic exit capture and privacy-scrubbed bundle workflow" src="assets/workflow-light.svg" width="100%">
+</picture>
+
 # Starfield Session Snapshot
 
-A lightweight, cross-platform, mod-organizer-agnostic desktop utility that automatically captures compact, deduplicated Starfield troubleshooting snapshots every time you exit the game—including clean exits, `Alt+F4`, console `qqq`, and crashes to desktop (CTDs).
+A lightweight, cross-platform desktop tray app that saves compact troubleshooting snapshots every time Starfield closes. It captures clean exits, `Alt+F4`, console `qqq`, and crashes to desktop (CTDs). Works with any Starfield setup—including Mod Organizer 2, Vortex, Creations, Xbox Game Pass, or manual installs.
 
 ## Features
 
-- **Cross-Platform & Zero Runtime Dependencies:** Single native Rust executable for Windows, Linux/SteamOS (Steam Deck / Proton), and macOS (CrossOver / Whisky).
-- **Mod Organizer Agnostic:** Works with **Mod Organizer 2** (reconstructs your virtual `Data` layer from `ModOrganizer.ini`, `modlist.txt`, profile INIs/plugins, and `overwrite/` even after USVFS unmounts), **Vortex**, and **Direct / Creations / Xbox Game Pass** installs.
-- **Persistent System Tray & Lightweight GUI:** Runs silently in the background with one-click **Bundle Latest Session (.zip)**, **Collect Snapshot Now**, and a 4-tab settings & session manager.
-- **Deduplicated Runtime Telemetry:**
+- **Cross-platform native binary:** Single Rust executable with zero runtime dependencies for Windows, Linux/SteamOS (Steam Deck / Proton), and macOS (CrossOver / Whisky).
+- **Works with any mod setup:** Supports **Mod Organizer 2** (reconstructs your virtual `Data` layer from `ModOrganizer.ini`, `modlist.txt`, profile INIs/plugins, and `overwrite/` even after USVFS unmounts), **Vortex**, **Creations**, **Xbox Game Pass**, and **manual installs**.
+- **Quiet system tray & GUI:** Runs silently in the background with one-click **Bundle Latest Session (.zip)**, **Collect Snapshot Now**, and a 4-tab settings and session manager.
+- **Deduplicated runtime telemetry:**
   - Freshness-guarded Papyrus digest (`[Papyrus] bEnableLogging=1` check, stack-frame script attribution, VM freeze/thaw counts, stack-dump tallies).
   - Hash-fingerprinted environment snapshots (`env_snapshots/`) and UTC-normalized `env_diff.json` tracking plugin, SFSE DLL version, config, and loose file changes.
   - `StarfieldEngineFixes.ini` crash log discovery with automatic filtering of benign `CrashHandler installed`-only `_crash.log` files.
-- **Tool-Agnostic Media Helper:** Automatically associates screenshots and clips captured during your session from Steam, Xbox Game Bar, NVIDIA ShadowPlay, AMD ReLive, OBS, ShareX, or any custom folder—no extra software required (optional FFmpeg slicing if already installed).
-- **Built-In Storage Management:** Automatic archiving (`archive/*.zip`), age/count/disk-cap cleanup, session pinning, and orphan environment-snapshot garbage collection.
-- **Privacy & Share-Safe Bundling:** Always redacts API keys/tokens; local snapshots retain full paths by default (with an optional scrub toggle), while one-click shareable `.zip` bundles scrub OS username paths (`<USER>`) by default for safe Discord/Nexus sharing.
+- **Tool-agnostic media helper:** Links screenshots and clips captured during your session from Steam, Xbox Game Bar, NVIDIA ShadowPlay, AMD ReLive, OBS, ShareX, or any custom folder. Optional FFmpeg slicing runs only if FFmpeg is already installed.
+- **Built-in storage cleanup:** Handles automatic archiving (`archive/*.zip`), age/count/disk-cap pruning, session pinning, and orphan environment-snapshot cleanup.
+- **Privacy and share-safe bundles:** Always redacts API keys and tokens. Local snapshots keep full paths by default (with an optional scrub toggle), while one-click `.zip` bundles replace your OS username with `<USER>` for safe Discord or Nexus sharing.
 
 ## Quick Start
 
-1. Download the release archive for your OS from **GitHub Releases** (or Nexus Mods) and extract `sf-snapshot`.
-2. Launch `sf-snapshot`. It auto-detects your Starfield install, Mod Organizer, and capture folders.
-3. Review or adjust paths in **Setup & Paths**, optionally enable **Start automatically on OS login**, and close the window to keep it running quietly in the system tray.
-4. Play Starfield normally. When you exit, a compact snapshot appears in your Snapshots folder—click the tray icon and choose **Bundle Latest Session (.zip)** whenever you want to share a session for troubleshooting.
+1. Download the release archive for your OS from [GitHub Releases](https://github.com/kalgsto/Starfield-Session-Snapshot/releases) (or Nexus Mods) and extract `sf-snapshot`.
+2. Launch `sf-snapshot`. It auto-detects your Starfield install, mod manager, and capture folders.
+3. Check your paths in **Setup & Paths**, optionally enable **Start automatically on OS login**, and close the window to keep it in the system tray.
+4. Play Starfield normally. When you exit, a compact snapshot is saved automatically. Click the tray icon and choose **Bundle Latest Session (.zip)** whenever you want to share a session.
 
 ## Headless CLI & Steam Deck Launch Wrapper
 
@@ -40,10 +45,11 @@ sf-snapshot --zip-latest
 
 ## Security & Antivirus Transparency
 
-Unsigned newly built executables are sometimes flagged by heuristic antivirus scanners on Nexus Mods. To keep every release verifiable:
+Newly built unsigned executables can trigger heuristic antivirus warnings on Nexus Mods. Every release is kept verifiable:
+
 - Release binaries are compiled strictly in public **GitHub Actions** workflows (never packed with UPX or obfuscated).
 - Every release ships with `SHA256SUMS.txt` and GitHub build provenance attestations.
-- The app never spawns hidden PowerShell or `cmd.exe` shells; Windows login autostart uses the standard per-user `HKCU\...\Run` registry key.
+- The app never spawns hidden PowerShell or `cmd.exe` shells. Windows login autostart uses the standard per-user `HKCU\...\Run` registry key.
 
 ## Building from Source
 
