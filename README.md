@@ -22,7 +22,7 @@ A lightweight, cross-platform desktop tray app that saves compact troubleshootin
 
 ## Quick Start
 
-1. Download the release archive for your OS from [GitHub Releases](https://github.com/kalgsto/Starfield-Session-Snapshot/releases) (or Nexus Mods) and extract `sf-snapshot`.
+1. Download the release archive for your OS from [GitHub Releases](https://github.com/RealFearTheReaper/Starfield-Session-Snapshot/releases) (or Nexus Mods) and extract `sf-snapshot`.
 2. Launch `sf-snapshot`. It auto-detects your Starfield install, mod manager, and capture folders.
 3. Check your paths in **Setup & Paths**, optionally enable **Start automatically on OS login**, and close the window to keep it in the system tray.
 4. Play Starfield normally. When you exit, a compact snapshot is saved automatically. Click the tray icon and choose **Bundle Latest Session (.zip)** whenever you want to share a session.

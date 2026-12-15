@@ -10,7 +10,7 @@ version = "0.2.1"
 edition = "2021"
 license = "MIT"
 authors = ["Starfield Session Snapshot Contributors"]
-repository = "https://github.com/kalgsto/Starfield-Session-Snapshot"
+repository = "https://github.com/RealFearTheReaper/Starfield-Session-Snapshot"
 
 [profile.release]
 opt-level = 3
