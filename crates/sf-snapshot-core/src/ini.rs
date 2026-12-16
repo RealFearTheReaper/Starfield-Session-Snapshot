@@ -1,7 +1,8 @@
 use crate::config::PrivacyConfig;
 use crate::redact::redact_text;
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -10,15 +11,22 @@ pub struct ParsedIni {
     pub redacted: bool,
 }
 
-pub fn parse_filtered_ini(
-    path: &Path,
+#[derive(Debug, Clone, Default)]
+pub struct MergedIni {
+    pub sections: BTreeMap<String, BTreeMap<String, String>>,
+    pub overrides: BTreeMap<String, BTreeMap<String, String>>,
+    pub redacted: bool,
+}
+
+fn parse_ini_str(
+    raw: &str,
     allowed_sections: &[&str],
+    default_section: &str,
     privacy: &PrivacyConfig,
-) -> Option<ParsedIni> {
-    let raw = fs::read_to_string(path).ok()?;
-    let san = redact_text(&raw, privacy);
+) -> ParsedIni {
+    let san = redact_text(raw, privacy);
     let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    let mut current = "_ROOT_".to_string();
+    let mut current = default_section.to_string();
 
     for line in san.text.lines() {
         let trimmed = line.trim();
@@ -48,10 +56,77 @@ pub fn parse_filtered_ini(
         }
     }
 
-    Some(ParsedIni {
+    ParsedIni {
         sections,
         redacted: san.redacted,
-    })
+    }
+}
+
+pub fn parse_filtered_ini(
+    path: &Path,
+    allowed_sections: &[&str],
+    privacy: &PrivacyConfig,
+) -> Option<ParsedIni> {
+    let raw = fs::read_to_string(path).ok()?;
+    Some(parse_ini_str(&raw, allowed_sections, "_ROOT_", privacy))
+}
+
+pub fn parse_ini_or_toml_kv(
+    path: &Path,
+    max_bytes: u64,
+    default_section: &str,
+    privacy: &PrivacyConfig,
+) -> Option<ParsedIni> {
+    let f = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let raw = String::from_utf8_lossy(&buf);
+    Some(parse_ini_str(&raw, &[], default_section, privacy))
+}
+
+pub fn merge_ini_case_insensitive(
+    base: Option<ParsedIni>,
+    override_ini: Option<ParsedIni>,
+) -> MergedIni {
+    let mut redacted = false;
+    let mut sections: BTreeMap<String, BTreeMap<String, String>> = match base {
+        Some(b) => {
+            redacted |= b.redacted;
+            b.sections
+        }
+        None => BTreeMap::new(),
+    };
+    let mut overrides: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+
+    if let Some(ov) = override_ini {
+        redacted |= ov.redacted;
+        for (ov_sec, ov_entries) in ov.sections {
+            let target_sec = sections
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(&ov_sec))
+                .cloned()
+                .unwrap_or(ov_sec);
+
+            let sec_map = sections.entry(target_sec.clone()).or_default();
+            let ov_sec_map = overrides.entry(target_sec).or_default();
+
+            for (ov_key, ov_val) in ov_entries {
+                let target_key = sec_map
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(&ov_key))
+                    .cloned()
+                    .unwrap_or(ov_key);
+                sec_map.insert(target_key.clone(), ov_val.clone());
+                ov_sec_map.insert(target_key, ov_val);
+            }
+        }
+    }
+
+    MergedIni {
+        sections,
+        overrides,
+        redacted,
+    }
 }
 
 pub fn parse_engine_fixes_crash_dir(sef_ini_path: &Path, game_root: Option<&Path>) -> Option<PathBuf> {

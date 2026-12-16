@@ -1,14 +1,17 @@
 use crate::config::{ModManagerKind, PrivacyConfig};
-use crate::ini::parse_filtered_ini;
+use crate::ini::{merge_ini_case_insensitive, parse_filtered_ini, parse_ini_or_toml_kv};
 use crate::mod_organizer::ResolvedModLayout;
 use crate::pe_version::read_pe_version;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
+
+const SFSE_CUSTOM_OVERRIDE_MAX_BYTES: u64 = 64 * 1024;
+const SFSE_CUSTOM_OVERRIDE_MAX_FILES: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -59,6 +62,12 @@ pub struct EnvironmentSnapshot {
     pub ini_custom_relevant: Option<BTreeMap<String, BTreeMap<String, String>>>,
     pub ini_prefs_relevant: Option<BTreeMap<String, BTreeMap<String, String>>>,
     pub ini_engine_fixes: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ini_engine_fixes_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ini_engine_fixes_overrides: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sfse_custom_overrides: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +77,7 @@ pub struct BuiltEnvironment {
     pub pretty_json: String,
     pub redacted_ini: bool,
     pub engine_fixes_ini_path: Option<PathBuf>,
+    pub engine_fixes_custom_ini_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +106,62 @@ fn sha256_hex_12(text: &str) -> String {
     hasher.update(text.as_bytes());
     let digest = hex::encode(hasher.finalize());
     digest.chars().take(12).collect()
+}
+
+fn has_consecutive_digits(s: &str, min_run: usize) -> bool {
+    let mut run = 0usize;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            run += 1;
+            if run >= min_run {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_backup_or_archive_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if [".bak", ".old", ".orig", ".baked", ".tmp"]
+        .iter()
+        .any(|suf| lower.ends_with(suf))
+    {
+        return true;
+    }
+    if lower.contains("_202") {
+        return true;
+    }
+    let stem = Path::new(&lower)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&lower);
+    has_consecutive_digits(stem, 8)
+}
+
+pub(crate) fn is_generic_sfse_custom_override_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == "starfieldenginefixescustom.ini" || is_backup_or_archive_filename(name) {
+        return false;
+    }
+    [
+        "custom.ini",
+        "_custom.ini",
+        ".custom.ini",
+        "user.ini",
+        "_user.ini",
+        "custom.toml",
+        "_custom.toml",
+        ".custom.toml",
+    ]
+    .iter()
+    .any(|suf| lower.ends_with(suf))
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn read_noncomment_lines(path: &Path) -> Vec<String> {
@@ -142,6 +208,8 @@ pub fn build_environment_snapshot(
     let mut loose_files_map: BTreeMap<String, LooseFileEntry> = BTreeMap::new();
     let mut loose_summary: BTreeMap<String, DirSummaryCount> = BTreeMap::new();
     let mut engine_fixes_ini_path: Option<PathBuf> = None;
+    let mut engine_fixes_custom_ini_path: Option<PathBuf> = None;
+    let mut sfse_custom_override_paths: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
 
     let tracked_dirs = ["Scripts", "Interface", "Meshes", "Animations", "Strings"];
     let summary_dirs = ["Textures", "Sound", "Music", "Video"];
@@ -225,6 +293,13 @@ pub fn build_environment_snapshot(
                         );
                         if name.eq_ignore_ascii_case("StarfieldEngineFixes.ini") {
                             engine_fixes_ini_path = Some(p.clone());
+                        } else if name.eq_ignore_ascii_case("StarfieldEngineFixesCustom.ini") {
+                            engine_fixes_custom_ini_path = Some(p.clone());
+                        } else if is_generic_sfse_custom_override_filename(name) {
+                            sfse_custom_override_paths.insert(
+                                name.to_ascii_lowercase(),
+                                (name.to_string(), p.clone()),
+                            );
                         }
                     }
                 }
@@ -293,13 +368,65 @@ pub fn build_environment_snapshot(
         .prefs_ini
         .as_deref()
         .and_then(|p| parse_filtered_ini(p, &["SaveGame", "General", "Papyrus"], privacy));
-    let sef_ini = engine_fixes_ini_path
+
+    let sef_base_parsed = engine_fixes_ini_path
+        .as_deref()
+        .and_then(|p| parse_filtered_ini(p, &[], privacy));
+    let sef_custom_parsed = engine_fixes_custom_ini_path
         .as_deref()
         .and_then(|p| parse_filtered_ini(p, &[], privacy));
 
+    let mut ini_engine_fixes_sources = Vec::new();
+    if sef_base_parsed.is_some() {
+        let name = engine_fixes_ini_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("StarfieldEngineFixes.ini");
+        ini_engine_fixes_sources.push(name.to_string());
+    }
+    if sef_custom_parsed.is_some() {
+        let name = engine_fixes_custom_ini_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("StarfieldEngineFixesCustom.ini");
+        ini_engine_fixes_sources.push(name.to_string());
+    }
+
+    let sef_merged = merge_ini_case_insensitive(sef_base_parsed, sef_custom_parsed);
+    let ini_engine_fixes = if ini_engine_fixes_sources.is_empty() {
+        None
+    } else {
+        Some(sef_merged.sections)
+    };
+    let ini_engine_fixes_overrides = sef_merged.overrides;
+
+    let mut sfse_custom_overrides: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>> =
+        BTreeMap::new();
+    let mut sfse_custom_redacted = false;
+    let mut seen_override_canonical: BTreeSet<PathBuf> = BTreeSet::new();
+    for (_lower_name, (orig_name, path)) in sfse_custom_override_paths {
+        if sfse_custom_overrides.len() >= SFSE_CUSTOM_OVERRIDE_MAX_FILES {
+            break;
+        }
+        if !seen_override_canonical.insert(canonical_or_self(&path)) {
+            continue;
+        }
+        if let Some(parsed) =
+            parse_ini_or_toml_kv(&path, SFSE_CUSTOM_OVERRIDE_MAX_BYTES, "root", privacy)
+        {
+            sfse_custom_redacted |= parsed.redacted;
+            if !parsed.sections.is_empty() {
+                sfse_custom_overrides.insert(orig_name, parsed.sections);
+            }
+        }
+    }
+
     let redacted_ini = custom_ini.as_ref().is_some_and(|i| i.redacted)
         || prefs_ini.as_ref().is_some_and(|i| i.redacted)
-        || sef_ini.as_ref().is_some_and(|i| i.redacted);
+        || sef_merged.redacted
+        || sfse_custom_redacted;
 
     let snapshot = EnvironmentSnapshot {
         schema_version: 2,
@@ -316,7 +443,10 @@ pub fn build_environment_snapshot(
         loose_summary_only_counts: loose_summary,
         ini_custom_relevant: custom_ini.map(|i| i.sections),
         ini_prefs_relevant: prefs_ini.map(|i| i.sections),
-        ini_engine_fixes: sef_ini.map(|i| i.sections),
+        ini_engine_fixes,
+        ini_engine_fixes_sources,
+        ini_engine_fixes_overrides,
+        sfse_custom_overrides,
     };
 
     let compact = serde_json::to_string(&snapshot).unwrap_or_default();
@@ -329,6 +459,7 @@ pub fn build_environment_snapshot(
         pretty_json,
         redacted_ini,
         engine_fixes_ini_path,
+        engine_fixes_custom_ini_path,
     }
 }
 

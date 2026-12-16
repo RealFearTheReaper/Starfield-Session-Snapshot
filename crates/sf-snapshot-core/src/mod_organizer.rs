@@ -61,6 +61,25 @@ fn parse_mo2_ini(ini_path: &Path) -> BTreeMap<String, String> {
     map
 }
 
+fn find_exact_file_ci(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    let direct = dir.join(target_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn resolve_mo2_path(raw: Option<&String>, base_dir: &Path, default_sub: &str) -> PathBuf {
     match raw {
         Some(v) if !v.is_empty() => {
@@ -122,16 +141,13 @@ pub fn resolve_mod_layout(cfg: &AppConfig, env: &DiscoveredEnvironment) -> Resol
                     let prof_dir = profiles_dir.join(prof);
 
                     // Profile-local plugins.txt & INIs override global ones when present
-                    let prof_plugins = prof_dir.join("plugins.txt");
-                    if prof_plugins.exists() {
+                    if let Some(prof_plugins) = find_exact_file_ci(&prof_dir, "plugins.txt") {
                         plugins_txt = Some(prof_plugins);
                     }
-                    let prof_custom = prof_dir.join("starfieldcustom.ini");
-                    if prof_custom.exists() {
+                    if let Some(prof_custom) = find_exact_file_ci(&prof_dir, "StarfieldCustom.ini") {
                         custom_ini = Some(prof_custom);
                     }
-                    let prof_prefs = prof_dir.join("starfieldprefs.ini");
-                    if prof_prefs.exists() {
+                    if let Some(prof_prefs) = find_exact_file_ci(&prof_dir, "StarfieldPrefs.ini") {
                         prefs_ini = Some(prof_prefs);
                     }
 

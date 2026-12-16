@@ -953,4 +953,356 @@ zip_scrub_usernames_default = true
         assert_eq!(exact_tail.text, "112345678\n212345678\n");
         assert_eq!(exact_tail.kept_bytes, 20);
     }
+
+    fn build_direct_layout(game_root: &std::path::Path, docs_root: &std::path::Path) -> mod_organizer::ResolvedModLayout {
+        let mut cfg = AppConfig::default();
+        cfg.paths.game_root = Some(game_root.to_path_buf());
+        cfg.paths.docs_root = Some(docs_root.to_path_buf());
+        cfg.mod_manager.kind = ModManagerKind::Direct;
+        let env = discovery::discover_environment(&cfg);
+        mod_organizer::resolve_mod_layout(&cfg, &env)
+    }
+
+    #[test]
+    fn engine_fixes_custom_ini_overrides_base_case_insensitively() {
+        let tmp = tempdir().unwrap();
+        let game_root = tmp.path().join("Game");
+        let docs_root = tmp.path().join("Docs");
+        let plugins_dir = game_root.join("Data/SFSE/Plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::create_dir_all(&docs_root).unwrap();
+
+        fs::write(
+            plugins_dir.join("StarfieldEngineFixes.ini"),
+            "[Settings]\nbEngineLoadOptimizer=0\nbIncreaseFileHandleLimit=0\nbBaseOnlyFlag=1\n",
+        )
+        .unwrap();
+        fs::write(
+            plugins_dir.join("StarfieldEngineFixesCustom.ini"),
+            "[settings]\nbengineloadoptimizer=1\nbIncreaseFileHandleLimit=1\nbCustomAdded=1\n",
+        )
+        .unwrap();
+
+        let layout = build_direct_layout(&game_root, &docs_root);
+        let built = env_snapshot::build_environment_snapshot(
+            Some(&game_root),
+            &layout,
+            &PrivacyConfig::default(),
+        );
+
+        let merged = built
+            .snapshot
+            .ini_engine_fixes
+            .as_ref()
+            .expect("ini_engine_fixes should be populated");
+        assert_eq!(merged.len(), 1, "case-insensitive section merge must not duplicate [Settings]");
+        let settings = merged.get("Settings").expect("canonical [Settings] section");
+        assert_eq!(settings.get("bEngineLoadOptimizer").map(String::as_str), Some("1"));
+        assert_eq!(settings.get("bIncreaseFileHandleLimit").map(String::as_str), Some("1"));
+        assert_eq!(settings.get("bBaseOnlyFlag").map(String::as_str), Some("1"));
+        assert_eq!(settings.get("bCustomAdded").map(String::as_str), Some("1"));
+        assert!(!settings.contains_key("bengineloadoptimizer"));
+
+        assert_eq!(
+            built.snapshot.ini_engine_fixes_sources,
+            vec![
+                "StarfieldEngineFixes.ini".to_string(),
+                "StarfieldEngineFixesCustom.ini".to_string()
+            ]
+        );
+
+        let ov = built
+            .snapshot
+            .ini_engine_fixes_overrides
+            .get("Settings")
+            .expect("override [Settings] section");
+        assert_eq!(ov.len(), 3);
+        assert_eq!(ov.get("bEngineLoadOptimizer").map(String::as_str), Some("1"));
+        assert_eq!(ov.get("bIncreaseFileHandleLimit").map(String::as_str), Some("1"));
+        assert_eq!(ov.get("bCustomAdded").map(String::as_str), Some("1"));
+        assert!(!ov.contains_key("bBaseOnlyFlag"));
+        assert!(built.snapshot.sfse_custom_overrides.is_empty());
+    }
+
+    #[test]
+    fn engine_fixes_ignores_timestamped_custom_backups() {
+        let tmp = tempdir().unwrap();
+        let game_root = tmp.path().join("Game");
+        let docs_root = tmp.path().join("Docs");
+        let plugins_dir = game_root.join("Data/SFSE/Plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::create_dir_all(&docs_root).unwrap();
+
+        fs::write(
+            plugins_dir.join("StarfieldEngineFixes.ini"),
+            "[Settings]\nbEngineLoadOptimizer=0\n",
+        )
+        .unwrap();
+        fs::write(
+            plugins_dir.join("StarfieldEngineFixesCustom_261120212603.ini"),
+            "[Settings]\nbEngineLoadOptimizer=1\n",
+        )
+        .unwrap();
+        fs::write(
+            plugins_dir.join("StarfieldEngineFixesCustom.ini.bak"),
+            "[Settings]\nbEngineLoadOptimizer=1\n",
+        )
+        .unwrap();
+        fs::write(
+            plugins_dir.join("ExamplePluginCustom_20261213.ini"),
+            "[General]\nEnabled=1\n",
+        )
+        .unwrap();
+        fs::write(
+            plugins_dir.join("OtherCustom.ini.baked"),
+            "[General]\nEnabled=1\n",
+        )
+        .unwrap();
+
+        let layout = build_direct_layout(&game_root, &docs_root);
+        let built = env_snapshot::build_environment_snapshot(
+            Some(&game_root),
+            &layout,
+            &PrivacyConfig::default(),
+        );
+
+        let settings = built
+            .snapshot
+            .ini_engine_fixes
+            .as_ref()
+            .and_then(|m| m.get("Settings"))
+            .expect("base Settings section");
+        assert_eq!(settings.get("bEngineLoadOptimizer").map(String::as_str), Some("0"));
+        assert_eq!(
+            built.snapshot.ini_engine_fixes_sources,
+            vec!["StarfieldEngineFixes.ini".to_string()]
+        );
+        assert!(built.snapshot.ini_engine_fixes_overrides.is_empty());
+        assert!(built.snapshot.sfse_custom_overrides.is_empty());
+    }
+
+    #[test]
+    fn sfse_custom_overrides_captures_generic_plugin_custom_ini_and_toml() {
+        let tmp = tempdir().unwrap();
+        let game_root = tmp.path().join("Game");
+        let docs_root = tmp.path().join("Docs");
+        let plugins_dir = game_root.join("Data/SFSE/Plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::create_dir_all(&docs_root).unwrap();
+
+        fs::write(
+            plugins_dir.join("StarfieldEngineFixes.ini"),
+            "[Settings]\nbEngineLoadOptimizer=0\n",
+        )
+        .unwrap();
+        fs::write(
+            plugins_dir.join("StarfieldEngineFixesCustom.ini"),
+            "[Settings]\nbEngineLoadOptimizer=1\n",
+        )
+        .unwrap();
+        fs::write(
+            plugins_dir.join("ExamplePluginCustom.ini"),
+            "; comment\n[General]\nbEnabled = 1\nsExportDir = C:\\Users\\SampleUser\\Documents\\Export\n",
+        )
+        .unwrap();
+        fs::write(
+            plugins_dir.join("Another_custom.toml"),
+            "# comment\nroot_flag = true\n[tuning]\nmax_threads = 8\n",
+        )
+        .unwrap();
+
+        let layout = build_direct_layout(&game_root, &docs_root);
+        let privacy = PrivacyConfig {
+            scrub_usernames: true,
+            extra_redact_terms: vec![],
+        };
+        let built = env_snapshot::build_environment_snapshot(Some(&game_root), &layout, &privacy);
+
+        assert!(
+            !built
+                .snapshot
+                .sfse_custom_overrides
+                .contains_key("StarfieldEngineFixesCustom.ini"),
+            "StarfieldEngineFixesCustom.ini must not be duplicated in sfse_custom_overrides"
+        );
+        let ini_ov = built
+            .snapshot
+            .sfse_custom_overrides
+            .get("ExamplePluginCustom.ini")
+            .expect("ExamplePluginCustom.ini captured");
+        assert_eq!(
+            ini_ov
+                .get("General")
+                .and_then(|s| s.get("bEnabled"))
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            ini_ov
+                .get("General")
+                .and_then(|s| s.get("sExportDir"))
+                .map(String::as_str),
+            Some("C:\\Users\\<USER>\\Documents\\Export")
+        );
+
+        let toml_ov = built
+            .snapshot
+            .sfse_custom_overrides
+            .get("Another_custom.toml")
+            .expect("Another_custom.toml captured");
+        assert_eq!(
+            toml_ov
+                .get("root")
+                .and_then(|s| s.get("root_flag"))
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            toml_ov
+                .get("tuning")
+                .and_then(|s| s.get("max_threads"))
+                .map(String::as_str),
+            Some("8")
+        );
+        assert!(built.redacted_ini);
+    }
+
+    #[test]
+    fn env_hash_changes_when_custom_override_changes() {
+        let tmp = tempdir().unwrap();
+        let game_root = tmp.path().join("Game");
+        let docs_root = tmp.path().join("Docs");
+        let plugins_dir = game_root.join("Data/SFSE/Plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::create_dir_all(&docs_root).unwrap();
+
+        fs::write(
+            plugins_dir.join("StarfieldEngineFixes.ini"),
+            "[Settings]\nbEngineLoadOptimizer=0\n",
+        )
+        .unwrap();
+        fs::write(
+            plugins_dir.join("StarfieldEngineFixesCustom.ini"),
+            "[Settings]\nbEngineLoadOptimizer=0\n",
+        )
+        .unwrap();
+
+        let layout = build_direct_layout(&game_root, &docs_root);
+        let before = env_snapshot::build_environment_snapshot(
+            Some(&game_root),
+            &layout,
+            &PrivacyConfig::default(),
+        );
+
+        fs::write(
+            plugins_dir.join("StarfieldEngineFixesCustom.ini"),
+            "[Settings]\nbEngineLoadOptimizer=1\n",
+        )
+        .unwrap();
+
+        let after = env_snapshot::build_environment_snapshot(
+            Some(&game_root),
+            &layout,
+            &PrivacyConfig::default(),
+        );
+        assert_ne!(before.fingerprint, after.fingerprint);
+    }
+
+    #[test]
+    fn base_game_ini_mo2_priority_and_backup_isolation() {
+        let tmp = tempdir().unwrap();
+        let game_root = tmp.path().join("Game");
+        let docs_root = tmp.path().join("Docs");
+        let mo2_root = tmp.path().join("MO2");
+        let prof_dir = mo2_root.join("profiles/Default");
+        fs::create_dir_all(game_root.join("Data")).unwrap();
+        fs::create_dir_all(&docs_root).unwrap();
+        fs::create_dir_all(&prof_dir).unwrap();
+
+        fs::write(
+            mo2_root.join("ModOrganizer.ini"),
+            "[General]\nselected_profile=@ByteArray(Default)\n",
+        )
+        .unwrap();
+        // Shipped Starfield.ini in game root is intentionally not merged into ini_custom_relevant
+        fs::write(
+            game_root.join("Starfield.ini"),
+            "[General]\nsStartingConsoleCommand=bat game_default\n",
+        )
+        .unwrap();
+        // Global My Games INIs + backup siblings that must never shadow them
+        fs::write(
+            docs_root.join("StarfieldCustom.ini"),
+            "[Archive]\nbInvalidateOlderFiles=0\n",
+        )
+        .unwrap();
+        fs::write(
+            docs_root.join("StarfieldCustom.ini.baked"),
+            "[Archive]\nbInvalidateOlderFiles=9\n",
+        )
+        .unwrap();
+        fs::write(
+            docs_root.join("StarfieldPrefs.ini"),
+            "[SaveGame]\nbAllowScriptedAutosave=1\n",
+        )
+        .unwrap();
+        fs::write(
+            docs_root.join("StarfieldPrefs.ini.bak"),
+            "[SaveGame]\nbAllowScriptedAutosave=0\n",
+        )
+        .unwrap();
+        // Profile-local StarfieldCustom.ini overrides My Games; StarfieldPrefs.ini falls back to My Games
+        fs::write(
+            prof_dir.join("StarfieldCustom.ini"),
+            "[Archive]\nbInvalidateOlderFiles=1\n",
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.paths.game_root = Some(game_root.clone());
+        cfg.paths.docs_root = Some(docs_root.clone());
+        cfg.mod_manager.kind = ModManagerKind::Mo2;
+        cfg.mod_manager.mo2_instance_dir = Some(mo2_root);
+
+        let env = discovery::discover_environment(&cfg);
+        let layout = mod_organizer::resolve_mod_layout(&cfg, &env);
+        let built = env_snapshot::build_environment_snapshot(
+            Some(&game_root),
+            &layout,
+            &PrivacyConfig::default(),
+        );
+
+        let custom = built
+            .snapshot
+            .ini_custom_relevant
+            .as_ref()
+            .expect("ini_custom_relevant");
+        assert_eq!(
+            custom
+                .get("Archive")
+                .and_then(|s| s.get("bInvalidateOlderFiles"))
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(
+            custom
+                .get("General")
+                .and_then(|s| s.get("sStartingConsoleCommand"))
+                .is_none(),
+            "Starfield.ini should not be merged into ini_custom_relevant"
+        );
+
+        let prefs = built
+            .snapshot
+            .ini_prefs_relevant
+            .as_ref()
+            .expect("ini_prefs_relevant");
+        assert_eq!(
+            prefs
+                .get("SaveGame")
+                .and_then(|s| s.get("bAllowScriptedAutosave"))
+                .map(String::as_str),
+            Some("1")
+        );
+    }
 }

@@ -446,12 +446,20 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
     // Build environment snapshot (also locates StarfieldEngineFixes.ini across all layers)
     let env_info = build_environment_snapshot(env.game_root.as_deref(), &layout, &cfg.privacy);
 
-    // Discover crash log search directories
+    // Discover crash log search directories (custom override takes precedence over base INI)
     let mut crash_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(ref sef_ini) = env_info.engine_fixes_ini_path {
-        if let Some(custom_dir) = parse_engine_fixes_crash_dir(sef_ini, env.game_root.as_deref()) {
-            crash_dirs.push(custom_dir);
-        }
+    let sef_crash_dir = env_info
+        .engine_fixes_custom_ini_path
+        .as_deref()
+        .and_then(|p| parse_engine_fixes_crash_dir(p, env.game_root.as_deref()))
+        .or_else(|| {
+            env_info
+                .engine_fixes_ini_path
+                .as_deref()
+                .and_then(|p| parse_engine_fixes_crash_dir(p, env.game_root.as_deref()))
+        });
+    if let Some(custom_dir) = sef_crash_dir {
+        crash_dirs.push(custom_dir);
     }
     for layer in &layout.data_layers {
         crash_dirs.push(layer.path.join("SFSE").join("Plugins"));
