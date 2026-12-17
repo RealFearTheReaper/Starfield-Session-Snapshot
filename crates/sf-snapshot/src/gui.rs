@@ -1349,17 +1349,23 @@ impl SnapshotApp {
                             BORDER_SUBTLE
                         };
 
-                        let card_resp = egui::Frame::NONE
-                            .fill(card_fill)
-                            .stroke(egui::Stroke::new(1.0_f32, card_border))
-                            .corner_radius(egui::CornerRadius::same(7))
-                            .inner_margin(egui::Margin {
-                                left: 14,
-                                right: 12,
-                                top: 8,
-                                bottom: 8,
-                            })
-                            .show(ui, |ui| {
+                        let card_resp = ui
+                            .scope_builder(
+                                egui::UiBuilder::new()
+                                    .id_salt(("session_card", &rec.session_id, idx))
+                                    .sense(egui::Sense::click()),
+                                |ui| {
+                                    egui::Frame::NONE
+                                        .fill(card_fill)
+                                        .stroke(egui::Stroke::new(1.0_f32, card_border))
+                                        .corner_radius(egui::CornerRadius::same(7))
+                                        .inner_margin(egui::Margin {
+                                            left: 14,
+                                            right: 12,
+                                            top: 8,
+                                            bottom: 8,
+                                        })
+                                        .show(ui, |ui| {
                                 // Row 1: Right-to-left size + critical pills so session_id truncates cleanly with zero overlap
                                 hrow_rtl(ui, 22.0, |ui| {
                                     ui.allocate_ui_with_layout(
@@ -1584,10 +1590,12 @@ impl SnapshotApp {
                                         },
                                     );
                                 });
-                            })
+                                        });
+                                },
+                            )
                             .response;
 
-                        if card_resp.interact(egui::Sense::click()).clicked() {
+                        if card_resp.clicked() {
                             *action_select = Some(rec.session_id.clone());
                         }
 
@@ -4381,6 +4389,133 @@ mod hidden_tray_tests {
         assert!(!restored_out.shapes.is_empty());
         assert!(!shared.lock().unwrap().sessions_dirty);
         restored_out.drop_without_applying_deltas();
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn find_text_center_in_shape(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(ts) if ts.galley.text() == needle => {
+                Some(ts.pos + ts.galley.rect.center().to_vec2())
+            }
+            egui::Shape::Vec(children) => children
+                .iter()
+                .find_map(|child| find_text_center_in_shape(child, needle)),
+            _ => None,
+        }
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        shapes
+            .iter()
+            .find_map(|cs| find_text_center_in_shape(&cs.shape, needle))
+    }
+
+    fn click_at(
+        ctx: &egui::Context,
+        app: &mut SnapshotApp,
+        frame_base: u32,
+        pos: egui::Pos2,
+    ) {
+        let mut hover_in = test_raw_input(frame_base);
+        hover_in.events.push(egui::Event::PointerMoved(pos));
+        let out0 = ctx.run_ui(hover_in, |ui| {
+            app.run_logic_step(ui.ctx());
+            app.render_ui(ui);
+        });
+        out0.drop_without_applying_deltas();
+
+        let mut down_in = test_raw_input(frame_base + 1);
+        down_in.events.push(egui::Event::PointerMoved(pos));
+        down_in.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        let out1 = ctx.run_ui(down_in, |ui| {
+            app.run_logic_step(ui.ctx());
+            app.render_ui(ui);
+        });
+        out1.drop_without_applying_deltas();
+
+        let mut up_in = test_raw_input(frame_base + 2);
+        up_in.events.push(egui::Event::PointerMoved(pos));
+        up_in.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        let out2 = ctx.run_ui(up_in, |ui| {
+            app.run_logic_step(ui.ctx());
+            app.render_ui(ui);
+        });
+        out2.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn test_session_card_buttons_receive_clicks_without_card_stealing() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sf_snapshot_card_buttons_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let session_dir = tmp_dir.join("sessions").join("session_2026-12-17_120000");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::write(session_dir.join("summary.md"), "# Test session\n").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.paths.output_root = Some(tmp_dir.clone());
+        let shared = Arc::new(Mutex::new(SharedWatcherState::new(
+            cfg,
+            tmp_dir.join("config.toml"),
+        )));
+        let ctx = egui::Context::default();
+        let mut app = SnapshotApp::new(
+            ctx.clone(),
+            Arc::clone(&shared),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            true,
+        );
+
+        let layout_out = ctx.run_ui(test_raw_input(0), |ui| {
+            app.run_logic_step(ui.ctx());
+            app.render_ui(ui);
+        });
+        let export_pos = find_text_center(&layout_out.shapes, "Export .zip")
+            .expect("Export .zip button should render in session card");
+        let pin_pos = find_text_center(&layout_out.shapes, "Pin")
+            .expect("Pin button should render in session card");
+        let delete_pos = find_text_center(&layout_out.shapes, "Delete")
+            .expect("Delete button should render in session card");
+        layout_out.drop_without_applying_deltas();
+
+        // Clicking Export .zip must open the bundle picker modal
+        click_at(&ctx, &mut app, 1, export_pos);
+        assert!(
+            app.bundle_picker.is_some(),
+            "Export .zip click must not be swallowed by the parent session card"
+        );
+        app.bundle_picker = None;
+
+        // Clicking Delete must open the delete confirmation modal
+        click_at(&ctx, &mut app, 4, delete_pos);
+        assert!(
+            app.delete_confirm.is_some(),
+            "Delete click must not be swallowed by the parent session card"
+        );
+        app.delete_confirm = None;
+
+        // Clicking Pin must toggle the session's pinned state
+        assert!(!app.sessions[0].pinned);
+        click_at(&ctx, &mut app, 7, pin_pos);
+        assert!(
+            app.sessions[0].pinned,
+            "Pin click must not be swallowed by the parent session card"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

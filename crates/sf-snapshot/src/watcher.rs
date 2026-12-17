@@ -160,6 +160,7 @@ pub fn normalize_process_target(raw: &str) -> String {
         .to_string()
 }
 
+#[cfg(any(not(windows), test))]
 fn candidate_matches_target(candidate_raw: &str, t_low: &str, t_stem: &str) -> bool {
     let norm = normalize_process_target(candidate_raw);
     if norm.is_empty() {
