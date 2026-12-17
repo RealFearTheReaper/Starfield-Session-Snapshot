@@ -39,6 +39,7 @@ struct HeadlessRenderer {
 
 impl HeadlessRenderer {
     fn new() -> Self {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         #[cfg(windows)]
         if std::env::var_os("WGPU_BACKEND").is_none() {

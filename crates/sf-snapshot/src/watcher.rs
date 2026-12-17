@@ -119,6 +119,7 @@ pub fn refresh_process_names(sys: &mut System) {
             ProcessesToUpdate::All,
             true,
             sysinfo::ProcessRefreshKind::nothing()
+                .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
                 .with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
         );
     }
@@ -159,6 +160,40 @@ pub fn normalize_process_target(raw: &str) -> String {
         .to_string()
 }
 
+fn candidate_matches_target(candidate_raw: &str, t_low: &str, t_stem: &str) -> bool {
+    let norm = normalize_process_target(candidate_raw);
+    if norm.is_empty() {
+        return false;
+    }
+    let c_low = norm.to_ascii_lowercase();
+    c_low == t_low || c_low.trim_end_matches(".exe") == t_stem
+}
+
+fn process_matches_target(p: &sysinfo::Process, t_low: &str, t_stem: &str) -> bool {
+    let n = p.name().to_string_lossy().to_ascii_lowercase();
+    if n == t_low || n.trim_end_matches(".exe") == t_stem {
+        return true;
+    }
+    #[cfg(not(windows))]
+    {
+        // Linux /proc/<pid>/comm truncates process.name() to 15 bytes (TASK_COMM_LEN - 1),
+        // and Wine/Proton sets process.name() to wine64-preloader while passing the .exe in cmd().
+        if let Some(exe_name) = p.exe().and_then(|e| e.file_name()) {
+            let e_low = exe_name.to_string_lossy().to_ascii_lowercase();
+            if e_low == t_low || e_low.trim_end_matches(".exe") == t_stem {
+                return true;
+            }
+        }
+        if p.cmd().iter().any(|arg| {
+            let s = arg.to_string_lossy();
+            !s.starts_with('-') && candidate_matches_target(&s, t_low, t_stem)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn snapshot_watched_processes(sys: &System, names: &[String]) -> BTreeMap<String, bool> {
     let mut states = BTreeMap::new();
     for target in names {
@@ -168,10 +203,10 @@ pub fn snapshot_watched_processes(sys: &System, names: &[String]) -> BTreeMap<St
             continue;
         }
         let t_stem = t_low.trim_end_matches(".exe");
-        let running = sys.processes().values().any(|p| {
-            let n = p.name().to_string_lossy().to_ascii_lowercase();
-            n == t_low || n.trim_end_matches(".exe") == t_stem
-        });
+        let running = sys
+            .processes()
+            .values()
+            .any(|p| process_matches_target(p, &t_low, t_stem));
         states.insert(norm, running);
     }
     states
@@ -502,6 +537,25 @@ mod tests {
         snapshot_watched_processes,
     };
     use sysinfo::System;
+
+    #[test]
+    fn test_candidate_matches_target_handles_long_names_and_proton_paths() {
+        assert!(super::candidate_matches_target(
+            "/home/runner/work/target/debug/deps/sf_snapshot-364c396d9a71299b",
+            "sf_snapshot-364c396d9a71299b",
+            "sf_snapshot-364c396d9a71299b"
+        ));
+        assert!(super::candidate_matches_target(
+            r"Z:\Games\ModOrganizer\ModOrganizer.exe",
+            "modorganizer.exe",
+            "modorganizer"
+        ));
+        assert!(!super::candidate_matches_target(
+            "--config=ModOrganizer.exe",
+            "modorganizer.exe",
+            "modorganizer"
+        ));
+    }
 
     #[test]
     fn test_normalize_process_target_handles_full_paths_and_names() {
