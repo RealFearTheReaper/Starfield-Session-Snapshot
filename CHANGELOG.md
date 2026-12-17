@@ -2,6 +2,12 @@
 
 All notable changes to Starfield Session Snapshot are documented in this file.
 
+## [v0.2.3] - 2026-12-17
+
+### Fixed
+- **Session Card Button Hover & Click Handling (`sf-snapshot`):** Replaced post-`Frame` `card_resp.interact(egui::Sense::click())` with `UiBuilder::new().sense(egui::Sense::click())` so session cards no longer intercept hover, tooltips, or clicks on `Export .zip`, `Open`, `Attach Media...`, `Pin`, and `Delete` under `egui 0.38.1`. Added a headless `egui::Context` pointer-click regression test (`test_session_card_buttons_receive_clicks_without_card_stealing`).
+- **Windows Compiler Warning (`sf-snapshot`):** Gated `candidate_matches_target` in `watcher.rs` with `#[cfg(any(not(windows), test))]` to silence the Windows non-test `dead_code` warning.
+
 ## [v0.2.2] - 2026-12-16
 
 ### Added
