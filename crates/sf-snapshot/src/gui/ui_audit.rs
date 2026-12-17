@@ -39,22 +39,29 @@ struct HeadlessRenderer {
 
 impl HeadlessRenderer {
     fn new() -> Self {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        #[cfg(windows)]
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            desc.backends = wgpu::Backends::DX12;
+        }
+        let instance = wgpu::Instance::new(desc);
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: None,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
-        .or_else(|| {
+        .or_else(|_| {
             block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::LowPower,
                 compatible_surface: None,
                 force_fallback_adapter: true,
+                apply_limit_buckets: false,
             }))
         })
         .expect("No wgpu adapter available (neither hardware nor fallback)");
 
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             .expect("Failed to create wgpu device");
 
         Self { device, queue }
@@ -64,8 +71,11 @@ impl HeadlessRenderer {
         let ctx = egui::Context::default();
         apply_starfield_theme(&ctx);
 
-        let mut renderer =
-            egui_wgpu::Renderer::new(&self.device, wgpu::TextureFormat::Rgba8Unorm, None, 1, false);
+        let mut renderer = egui_wgpu::Renderer::new(
+            &self.device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            egui_wgpu::RendererOptions::default(),
+        );
 
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ui_audit_target"),
@@ -99,12 +109,15 @@ impl HeadlessRenderer {
             vp.native_pixels_per_point = Some(1.0);
             vp.inner_rect = Some(screen_rect);
 
-            let full_output = ctx.run(input, |ctx| {
-                app.render_ui(ctx);
+            let mut full_output = ctx.run_ui(input, |ui| {
+                app.run_logic_step(ui.ctx());
+                app.render_ui(ui);
             });
 
-            for (id, delta) in &full_output.textures_delta.set {
-                renderer.update_texture(&self.device, &self.queue, *id, delta);
+            for (id, deltas) in &full_output.textures_delta.set {
+                for delta in deltas {
+                    renderer.update_texture(&self.device, &self.queue, *id, delta);
+                }
             }
 
             if frame_idx == 3 {
@@ -132,6 +145,7 @@ impl HeadlessRenderer {
                         label: Some("ui_audit_pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &view,
+                            depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -146,6 +160,7 @@ impl HeadlessRenderer {
                         depth_stencil_attachment: None,
                         timestamp_writes: None,
                         occlusion_query_set: None,
+                        multiview_mask: None,
                     });
                     let mut rpass = rpass.forget_lifetime();
                     renderer.render(&mut rpass, &paint_jobs, &screen_descriptor);
@@ -192,12 +207,16 @@ impl HeadlessRenderer {
                 slice.map_async(wgpu::MapMode::Read, move |res| {
                     let _ = tx.send(res);
                 });
-                self.device.poll(wgpu::Maintain::Wait);
+                self.device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .expect("Failed to poll wgpu device");
                 rx.recv()
                     .expect("Staging map callback dropped")
                     .expect("Failed to map staging buffer");
 
-                let mapped = slice.get_mapped_range();
+                let mapped = slice
+                    .get_mapped_range()
+                    .expect("Failed to read mapped staging buffer");
                 let mut pixels = Vec::with_capacity((unpadded_bpr * height) as usize);
                 for row in 0..height as usize {
                     let start = row * padded_bpr as usize;
@@ -216,6 +235,7 @@ impl HeadlessRenderer {
             for id in &full_output.textures_delta.free {
                 renderer.free_texture(id);
             }
+            full_output.textures_delta.clear();
         }
 
         final_image.expect("Final frame was not rendered")
@@ -245,6 +265,7 @@ fn fixture_discovered() -> DiscoveredEnvironment {
             r"C:\Modding\MO2\Instances\Starfield_DarkStar_Overhaul_v4",
         )),
         vortex_deployment_json: None,
+        vortex_manifests: Vec::new(),
         media_dirs: vec![
             PathBuf::from(r"C:\Users\StarbornCommander\Pictures\Starfield"),
             PathBuf::from(r"C:\Users\StarbornCommander\Videos\NVIDIA\Starfield"),
@@ -480,6 +501,12 @@ fn build_fixture_app(tab: Tab, sessions: Vec<SessionRecord>, cfg: AppConfig) -> 
         shared: Arc::new(Mutex::new(shared_state)),
         paused: Arc::new(AtomicBool::new(false)),
         tray: None,
+        window_visible: true,
+        pending_initial_hide: false,
+        cloaked_for_initial_hide: false,
+        restore_repaints_remaining: 0,
+        focus_pending_after_show: false,
+        show_window_requested: Arc::new(AtomicBool::new(false)),
         tab,
         discovered: fixture_discovered(),
         sessions,

@@ -1,9 +1,20 @@
 use crate::config::{AppConfig, ModManagerKind};
-use crate::discovery::DiscoveredEnvironment;
+use crate::discovery::{DiscoveredEnvironment, VortexManifestRef};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VortexManifestSummary {
+    pub filename: String,
+    pub scope: String,
+    pub deployment_method: String,
+    pub file_count: usize,
+    pub mod_count: usize,
+    pub mtime_utc: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DataLayer {
@@ -25,8 +36,20 @@ pub struct ResolvedModLayout {
     pub prefs_ini: Option<PathBuf>,
     /// Extra directories to check for Papyrus/SFSE/crash logs (e.g., MO2 overwrite).
     pub extra_log_roots: Vec<PathBuf>,
-    /// Enabled mod names (from MO2 modlist.txt or Vortex deployment manifest).
+    /// Enabled mod names (from MO2 modlist.txt or merged Vortex deployment manifests).
     pub managed_mod_names: Vec<String>,
+    #[serde(default)]
+    pub vortex_manifests: Vec<VortexManifestSummary>,
+    #[serde(default)]
+    pub vortex_deployment_methods: Vec<String>,
+    #[serde(default)]
+    pub vortex_total_deployed_files: usize,
+    #[serde(skip)]
+    pub vortex_data_file_mods: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub vortex_game_root_file_mods: BTreeMap<String, String>,
+    #[serde(default)]
+    pub my_games_data_is_junction_to_game_data: bool,
 }
 
 fn strip_qt_byte_array(val: &str) -> String {
@@ -61,7 +84,30 @@ fn parse_mo2_ini(ini_path: &Path) -> BTreeMap<String, String> {
     map
 }
 
-fn find_exact_file_ci(dir: &Path, target_name: &str) -> Option<PathBuf> {
+pub(crate) fn canonical_paths_equal(a: &Path, b: &Path) -> bool {
+    let Ok(a_c) = fs::canonicalize(a) else {
+        return false;
+    };
+    let Ok(b_c) = fs::canonicalize(b) else {
+        return false;
+    };
+    if cfg!(windows) {
+        a_c.to_string_lossy()
+            .eq_ignore_ascii_case(&b_c.to_string_lossy())
+    } else {
+        a_c == b_c
+    }
+}
+
+fn normalize_vortex_rel_path(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s.trim_start_matches('/').to_ascii_lowercase()
+}
+
+pub(crate) fn find_exact_file_ci(dir: &Path, target_name: &str) -> Option<PathBuf> {
     let direct = dir.join(target_name);
     if direct.is_file() {
         return Some(direct);
@@ -113,6 +159,12 @@ pub fn resolve_mod_layout(cfg: &AppConfig, env: &DiscoveredEnvironment) -> Resol
     let mut extra_log_roots = Vec::new();
     let mut active_profile = None;
     let mut managed_mod_names = Vec::new();
+    let mut vortex_manifests = Vec::new();
+    let mut vortex_deployment_methods_set = BTreeSet::new();
+    let mut vortex_total_deployed_files = 0usize;
+    let mut vortex_data_file_mods = BTreeMap::new();
+    let mut vortex_game_root_file_mods = BTreeMap::new();
+    let mut my_games_data_is_junction_to_game_data = false;
 
     match env.detected_mod_manager {
         ModManagerKind::Mo2 => {
@@ -182,21 +234,140 @@ pub fn resolve_mod_layout(cfg: &AppConfig, env: &DiscoveredEnvironment) -> Resol
             }
         }
         ModManagerKind::Vortex => {
-            if let Some(ref dep_path) = env.vortex_deployment_json {
-                if let Ok(raw) = fs::read_to_string(dep_path) {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        if let Some(files) = val.get("files").and_then(|f| f.as_array()) {
-                            let mut mods = std::collections::BTreeSet::new();
-                            for f in files {
-                                if let Some(src) = f.get("source").and_then(|s| s.as_str()) {
-                                    mods.insert(src.to_string());
+            let mut manifest_refs = env.vortex_manifests.clone();
+            if manifest_refs.is_empty() {
+                if let Some(ref dep_path) = env.vortex_deployment_json {
+                    let scope = if env
+                        .game_root
+                        .as_deref()
+                        .and_then(|gr| dep_path.parent().map(|p| canonical_paths_equal(gr, p)))
+                        .unwrap_or(false)
+                    {
+                        "game_root"
+                    } else if env
+                        .game_root
+                        .as_deref()
+                        .and_then(|gr| {
+                            dep_path
+                                .parent()
+                                .map(|p| canonical_paths_equal(&gr.join("Data"), p))
+                        })
+                        .unwrap_or(false)
+                    {
+                        "data"
+                    } else {
+                        "explicit"
+                    };
+                    manifest_refs.push(VortexManifestRef {
+                        path: dep_path.clone(),
+                        scope: scope.to_string(),
+                    });
+                }
+            }
+
+            let mut all_mods = BTreeSet::new();
+            for m in &manifest_refs {
+                let Ok(raw) = fs::read_to_string(&m.path) else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+
+                let deployment_method = val
+                    .get("deploymentMethod")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                if !deployment_method.is_empty() {
+                    vortex_deployment_methods_set.insert(deployment_method.clone());
+                }
+
+                let is_game_root_target = match m.scope.as_str() {
+                    "game_root" => true,
+                    "data" => false,
+                    _ => {
+                        let target_path = val.get("targetPath").and_then(|t| t.as_str()).unwrap_or("");
+                        if target_path.is_empty() {
+                            false
+                        } else {
+                            let tp = Path::new(target_path);
+                            let matches_game_root = env
+                                .game_root
+                                .as_deref()
+                                .is_some_and(|gr| canonical_paths_equal(gr, tp));
+                            let ends_with_data = target_path
+                                .trim_end_matches(['\\', '/'])
+                                .to_ascii_lowercase()
+                                .ends_with("data");
+                            matches_game_root && !ends_with_data
+                        }
+                    }
+                };
+
+                let mut manifest_mods = BTreeSet::new();
+                let files_arr = val.get("files").and_then(|f| f.as_array());
+                let file_count = files_arr.map_or(0, Vec::len);
+                vortex_total_deployed_files += file_count;
+
+                if let Some(files) = files_arr {
+                    for f in files {
+                        let Some(src) = f
+                            .get("source")
+                            .and_then(|s| s.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        manifest_mods.insert(src.to_string());
+                        all_mods.insert(src.to_string());
+
+                        if let Some(rel_path) = f.get("relPath").and_then(|r| r.as_str()) {
+                            let norm = normalize_vortex_rel_path(rel_path);
+                            if !norm.is_empty() {
+                                if is_game_root_target {
+                                    vortex_game_root_file_mods.insert(norm.clone(), src.to_string());
+                                    if let Some(stripped) = norm.strip_prefix("data/") {
+                                        if !stripped.is_empty() {
+                                            vortex_data_file_mods
+                                                .insert(stripped.to_string(), src.to_string());
+                                        }
+                                    }
+                                } else {
+                                    vortex_data_file_mods.insert(norm, src.to_string());
                                 }
                             }
-                            managed_mod_names = mods.into_iter().collect();
                         }
                     }
                 }
+
+                let filename = m
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("vortex.deployment.json")
+                    .to_string();
+                let mtime_utc = fs::metadata(&m.path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .map(|st| {
+                        let dt: DateTime<Utc> = st.into();
+                        dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+                    })
+                    .unwrap_or_default();
+
+                vortex_manifests.push(VortexManifestSummary {
+                    filename,
+                    scope: m.scope.clone(),
+                    deployment_method,
+                    file_count,
+                    mod_count: manifest_mods.len(),
+                    mtime_utc,
+                });
             }
+            managed_mod_names = all_mods.into_iter().collect();
         }
         ModManagerKind::Direct | ModManagerKind::Auto => {}
     }
@@ -204,10 +375,18 @@ pub fn resolve_mod_layout(cfg: &AppConfig, env: &DiscoveredEnvironment) -> Resol
     if let Some(ref docs) = env.docs_root {
         let docs_data = docs.join("Data");
         if docs_data.exists() {
-            data_layers.push(DataLayer {
-                tag: "MyGamesData".to_string(),
-                path: docs_data,
-            });
+            let game_data = env.game_root.as_ref().map(|g| g.join("Data"));
+            if game_data
+                .as_deref()
+                .is_some_and(|gd| canonical_paths_equal(gd, &docs_data))
+            {
+                my_games_data_is_junction_to_game_data = true;
+            } else {
+                data_layers.push(DataLayer {
+                    tag: "MyGamesData".to_string(),
+                    path: docs_data,
+                });
+            }
         }
     }
 
@@ -220,5 +399,11 @@ pub fn resolve_mod_layout(cfg: &AppConfig, env: &DiscoveredEnvironment) -> Resol
         prefs_ini,
         extra_log_roots,
         managed_mod_names,
+        vortex_manifests,
+        vortex_deployment_methods: vortex_deployment_methods_set.into_iter().collect(),
+        vortex_total_deployed_files,
+        vortex_data_file_mods,
+        vortex_game_root_file_mods,
+        my_games_data_is_junction_to_game_data,
     }
 }

@@ -1,5 +1,5 @@
 use crate::bundle::create_shareable_zip;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ModManagerKind};
 use crate::discovery::discover_environment;
 use crate::env_snapshot::{build_environment_snapshot, compare_env_snapshots, EnvironmentSnapshot};
 use crate::ini::parse_engine_fixes_crash_dir;
@@ -1417,9 +1417,12 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
     record_file(&mut manifest_files, &mut redacted_count, "SESSION_SUMMARY.md", "computed", false);
 
     // Write ENVIRONMENT.md
-    let env_md = [
+    let mut env_md_lines = vec![
         format!("# Collection Environment - {}", session_id),
-        format!("- Timestamp (local 24h): {}", now_local.format("%Y-%m-%d %H:%M:%S")),
+        format!(
+            "- Timestamp (local 24h): {}",
+            now_local.format("%Y-%m-%d %H:%M:%S")
+        ),
         format!("- OS: {} ({})", env.os_name, env.platform_tag),
         format!("- Mod Manager: {}", layout.mod_manager.label()),
         format!(
@@ -1436,11 +1439,86 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
                 .map(|p| scrub_path_display(&p.to_string_lossy(), scrub))
                 .unwrap_or_else(|| "(not found)".to_string())
         ),
-        format!("- Files collected: {}", manifest_files.len()),
-        format!("- Files redacted: {}", redacted_count),
-    ]
-    .join("\n")
-        + "\n";
+    ];
+
+    if !env_info.snapshot.vortex_manifests.is_empty()
+        || layout.mod_manager == ModManagerKind::Vortex
+    {
+        let methods = if env_info.snapshot.vortex_deployment_methods.is_empty() {
+            "unknown".to_string()
+        } else {
+            env_info.snapshot.vortex_deployment_methods.join(", ")
+        };
+        env_md_lines.push(format!(
+            "- Vortex deployment: {} manifest(s) | method: {} | {} managed mods | {} deployed files",
+            env_info.snapshot.vortex_manifests.len(),
+            methods,
+            env_info.snapshot.managed_mod_names.len(),
+            env_info.snapshot.vortex_total_deployed_files
+        ));
+        for m in &env_info.snapshot.vortex_manifests {
+            let method = if m.deployment_method.is_empty() {
+                "unknown"
+            } else {
+                &m.deployment_method
+            };
+            env_md_lines.push(format!(
+                "  - {}: {} ({}, {} files, {} mods)",
+                m.scope, m.filename, method, m.file_count, m.mod_count
+            ));
+        }
+    }
+
+    if env_info.snapshot.my_games_data_is_junction_to_game_data {
+        env_md_lines.push(
+            "- My Games\\Data: NTFS junction -> GameData (deduplicated)".to_string(),
+        );
+    }
+
+    env_md_lines.push(format!(
+        "- BA2 archives: {} | Game-root loader/upscaler DLLs: {} | Address Library bins: {}",
+        env_info.snapshot.ba2_archives.len(),
+        env_info.snapshot.game_root_dlls.len(),
+        env_info.snapshot.address_library_files.len()
+    ));
+    env_md_lines.push(format!(
+        "- Base INIs captured: Starfield.ini={}, Data\\SFSE\\sfse.ini={}",
+        if env_info.snapshot.ini_starfield_base.is_some() {
+            "yes"
+        } else {
+            "no"
+        },
+        if env_info.snapshot.ini_sfse.is_some() {
+            "yes"
+        } else {
+            "no"
+        }
+    ));
+    let parsed_cfg_count = env_info
+        .snapshot
+        .sfse_plugin_configs
+        .iter()
+        .filter(|c| c.settings.is_some())
+        .count();
+    env_md_lines.push(format!(
+        "- SFSE plugins: {} DLLs | {} configs ({} with parsed settings)",
+        env_info.snapshot.sfse_dll_plugins.len(),
+        env_info.snapshot.sfse_plugin_configs.len(),
+        parsed_cfg_count
+    ));
+    if !env_info.snapshot.loose_summary_only_counts.is_empty() {
+        let parts: Vec<String> = env_info
+            .snapshot
+            .loose_summary_only_counts
+            .iter()
+            .map(|(k, v)| format!("{}={} ({} bytes)", k, v.file_count, v.total_bytes))
+            .collect();
+        env_md_lines.push(format!("- Loose summary counts: {}", parts.join(", ")));
+    }
+
+    env_md_lines.push(format!("- Files collected: {}", manifest_files.len()));
+    env_md_lines.push(format!("- Files redacted: {}", redacted_count));
+    let env_md = env_md_lines.join("\n") + "\n";
     fs::write(session_dir.join("ENVIRONMENT.md"), env_md)?;
     record_file(&mut manifest_files, &mut redacted_count, "ENVIRONMENT.md", "computed", false);
 

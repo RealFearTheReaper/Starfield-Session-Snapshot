@@ -1305,4 +1305,476 @@ zip_scrub_usernames_default = true
             Some("1")
         );
     }
+
+    #[test]
+    fn vortex_multi_manifest_auto_discovery_merge_and_provenance() {
+        let tmp = tempdir().unwrap();
+        let game_root = tmp.path().join("Game");
+        let docs_root = tmp.path().join("Docs");
+        let data_dir = game_root.join("Data");
+        fs::create_dir_all(data_dir.join("SFSE/Plugins")).unwrap();
+        fs::create_dir_all(data_dir.join("Scripts")).unwrap();
+        fs::create_dir_all(&docs_root).unwrap();
+
+        fs::write(game_root.join("sfse_loader.exe"), b"MZ").unwrap();
+        fs::write(game_root.join("sfse_1_16_244.dll"), b"MZ").unwrap();
+        fs::write(data_dir.join("SampleMod.esm"), b"TES4").unwrap();
+        fs::write(data_dir.join("SampleMod - Main.ba2"), b"BTDX").unwrap();
+        fs::write(data_dir.join("SFSE/Plugins/TestPlugin.dll"), b"MZ").unwrap();
+        fs::write(
+            data_dir.join("SFSE/Plugins/TestPlugin.ini"),
+            "[Settings]\nbEnabled = 1\n",
+        )
+        .unwrap();
+        fs::write(
+            data_dir.join("SFSE/Plugins/versionlib-1-16-244-0.bin"),
+            b"ADDRLIB",
+        )
+        .unwrap();
+        fs::write(data_dir.join("Scripts/TestQuest.pex"), b"PEX").unwrap();
+
+        let root_manifest = serde_json::json!({
+            "version": 1,
+            "deploymentMethod": "hardlink_activator",
+            "targetPath": game_root.to_string_lossy(),
+            "files": [
+                { "relPath": "sfse_loader.exe", "source": "SFSE 0.2.21" },
+                { "relPath": "sfse_1_16_244.dll", "source": "SFSE 0.2.21" }
+            ]
+        });
+        fs::write(
+            game_root.join("vortex.deployment.json"),
+            serde_json::to_string_pretty(&root_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let data_manifest = serde_json::json!({
+            "version": 1,
+            "deploymentMethod": "hardlink_activator",
+            "targetPath": data_dir.to_string_lossy(),
+            "files": [
+                { "relPath": "SampleMod.esm", "source": "SampleMod v1.0" },
+                { "relPath": "SampleMod - Main.ba2", "source": "SampleMod v1.0" },
+                { "relPath": "Scripts\\TestQuest.pex", "source": "SampleMod v1.0" },
+                { "relPath": "SFSE\\Plugins\\TestPlugin.dll", "source": "TestPlugin v2.0" },
+                { "relPath": "SFSE\\Plugins\\TestPlugin.ini", "source": "TestPlugin v2.0" },
+                { "relPath": "SFSE\\Plugins\\versionlib-1-16-244-0.bin", "source": "Address Library" }
+            ]
+        });
+        fs::write(
+            data_dir.join("vortex.deployment.starfield-data-folder.json"),
+            serde_json::to_string_pretty(&data_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.paths.game_root = Some(game_root.clone());
+        cfg.paths.docs_root = Some(docs_root.clone());
+        cfg.mod_manager.kind = ModManagerKind::Auto;
+        // Isolate from any local MO2 install on the host running tests
+        cfg.mod_manager.mo2_instance_dir = Some(tmp.path().join("NonExistentMO2"));
+
+        let env = discovery::discover_environment(&cfg);
+        assert_eq!(env.detected_mod_manager, ModManagerKind::Vortex);
+        assert_eq!(env.vortex_manifests.len(), 2);
+        assert_eq!(env.vortex_manifests[0].scope, "game_root");
+        assert_eq!(env.vortex_manifests[1].scope, "data");
+
+        let layout = mod_organizer::resolve_mod_layout(&cfg, &env);
+        assert_eq!(layout.mod_manager, ModManagerKind::Vortex);
+        assert_eq!(layout.vortex_manifests.len(), 2);
+        assert_eq!(
+            layout.vortex_deployment_methods,
+            vec!["hardlink_activator".to_string()]
+        );
+        assert_eq!(layout.vortex_total_deployed_files, 8);
+        assert_eq!(
+            layout.managed_mod_names,
+            vec![
+                "Address Library".to_string(),
+                "SFSE 0.2.21".to_string(),
+                "SampleMod v1.0".to_string(),
+                "TestPlugin v2.0".to_string(),
+            ]
+        );
+
+        let built = env_snapshot::build_environment_snapshot(
+            Some(&game_root),
+            &layout,
+            &PrivacyConfig::default(),
+        );
+        let snap = &built.snapshot;
+        assert_eq!(snap.mod_manager, ModManagerKind::Vortex);
+        assert_eq!(snap.vortex_manifests.len(), 2);
+        assert_eq!(snap.vortex_total_deployed_files, 8);
+        assert_eq!(
+            snap.data_plugin_files[0].vortex_mod.as_deref(),
+            Some("SampleMod v1.0")
+        );
+        assert_eq!(
+            snap.ba2_archives[0].vortex_mod.as_deref(),
+            Some("SampleMod v1.0")
+        );
+        assert_eq!(
+            snap.sfse_dll_plugins[0].vortex_mod.as_deref(),
+            Some("TestPlugin v2.0")
+        );
+        assert_eq!(
+            snap.sfse_plugin_configs[0].vortex_mod.as_deref(),
+            Some("TestPlugin v2.0")
+        );
+        assert_eq!(
+            snap.address_library_files[0].vortex_mod.as_deref(),
+            Some("Address Library")
+        );
+        assert_eq!(
+            snap.loose_tracked_files[0].vortex_mod.as_deref(),
+            Some("SampleMod v1.0")
+        );
+        assert_eq!(snap.game_root_dlls.len(), 2);
+        assert!(snap
+            .game_root_dlls
+            .iter()
+            .all(|d| d.vortex_mod.as_deref() == Some("SFSE 0.2.21")));
+
+        // Verify diff reports added/removed Vortex mods and manifest changes
+        let mut next_snap = snap.clone();
+        next_snap.managed_mod_names.push("NewVortexMod".to_string());
+        next_snap.managed_mod_names.retain(|m| m != "Address Library");
+        next_snap.vortex_manifests[1].mod_count = 4;
+        let diff = env_snapshot::compare_env_snapshots(snap, &next_snap);
+        assert_eq!(
+            diff.managed_mods_changed,
+            vec![
+                "ADDED: NewVortexMod".to_string(),
+                "REMOVED: Address Library".to_string(),
+            ]
+        );
+        assert_eq!(
+            diff.vortex_manifests_changed,
+            vec!["MODIFIED: data/vortex.deployment.starfield-data-folder.json".to_string()]
+        );
+    }
+
+    #[test]
+    fn my_games_data_junction_deduplication_preserves_game_data_and_1x_counts() {
+        let tmp = tempdir().unwrap();
+        let game_root = tmp.path().join("Game");
+        let docs_root = tmp.path().join("Docs");
+        let out_root = tmp.path().join("Out");
+        let game_data = game_root.join("Data");
+        let docs_data = docs_root.join("Data");
+
+        fs::create_dir_all(game_data.join("Scripts")).unwrap();
+        fs::create_dir_all(game_data.join("Sound")).unwrap();
+        fs::create_dir_all(game_data.join("Textures")).unwrap();
+        fs::create_dir_all(game_data.join("Video")).unwrap();
+        fs::create_dir_all(&docs_root).unwrap();
+
+        fs::write(game_data.join("TestMod.esm"), b"TES4").unwrap();
+        fs::write(game_data.join("Scripts/Main.pex"), b"PEX").unwrap();
+        fs::write(game_data.join("Sound/shot.wav"), b"RIFF1234").unwrap();
+        fs::write(game_data.join("Textures/tex.dds"), b"DDS ").unwrap();
+        fs::write(game_data.join("Video/intro.bk2"), b"BIK2").unwrap();
+
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&docs_data)
+                .arg(&game_data)
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&game_data, &docs_data).unwrap();
+        }
+
+        let cfg = base_test_cfg(&game_root, &docs_root, &out_root);
+        let env = discovery::discover_environment(&cfg);
+        let layout = mod_organizer::resolve_mod_layout(&cfg, &env);
+        assert!(layout.my_games_data_is_junction_to_game_data);
+        assert_eq!(layout.data_layers.len(), 1);
+        assert_eq!(layout.data_layers[0].tag, "GameData");
+
+        let built = env_snapshot::build_environment_snapshot(
+            Some(&game_root),
+            &layout,
+            &PrivacyConfig::default(),
+        );
+        let snap = &built.snapshot;
+        assert!(snap.my_games_data_is_junction_to_game_data);
+        assert_eq!(snap.data_plugin_files.len(), 1);
+        assert_eq!(snap.data_plugin_files[0].source, "GameData");
+        assert_eq!(snap.loose_tracked_files.len(), 1);
+        assert_eq!(snap.loose_tracked_files[0].source, "GameData");
+        assert_eq!(snap.loose_summary_only_counts["Sound"].file_count, 1);
+        assert_eq!(snap.loose_summary_only_counts["Textures"].file_count, 1);
+        assert_eq!(snap.loose_summary_only_counts["Video"].file_count, 1);
+
+        let req = collector::CollectRequest {
+            trigger_source: "unit_test".to_string(),
+            session_start_utc: Some(Utc::now() - chrono::Duration::minutes(1)),
+            watched_process_states: Default::default(),
+            force: true,
+        };
+        let outcome = collector::run_collection(&cfg, &req).unwrap();
+        let sdir = outcome.session_dir.unwrap();
+        let env_md = fs::read_to_string(sdir.join("ENVIRONMENT.md")).unwrap();
+        assert!(env_md.contains("My Games\\Data: NTFS junction -> GameData (deduplicated)"));
+
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&docs_data);
+        #[cfg(unix)]
+        let _ = fs::remove_file(&docs_data);
+    }
+
+    #[test]
+    fn env_parity_signals_ba2_root_dlls_addrlib_inis_recursive_sfse_tracked_dirs_and_settings_diff() {
+        let tmp = tempdir().unwrap();
+        let game_root = tmp.path().join("Game");
+        let docs_root = tmp.path().join("Docs");
+        let data_dir = game_root.join("Data");
+
+        fs::create_dir_all(data_dir.join("SFSE/Plugins/OSF/Settings/schemas")).unwrap();
+        fs::create_dir_all(data_dir.join("SFSE/Plugins/AISS")).unwrap();
+        fs::create_dir_all(data_dir.join("SFSE/Plugins/TooDeep/a/b/c")).unwrap();
+        for dir in ["Geometries", "Materials", "Vis", "Seq", "LODSettings"] {
+            fs::create_dir_all(data_dir.join(dir)).unwrap();
+        }
+        fs::create_dir_all(&docs_root).unwrap();
+
+        // GameRoot binaries (tracked vs unrelated)
+        for bin in [
+            "sfse_loader.exe",
+            "sfse_1_16_244.dll",
+            "winhttp.dll",
+            "nvngx_dlss.dll",
+            "sl.interposer.dll",
+            "libxess.dll",
+            "CKPE.Starfield.dll",
+            "Qt5Core.dll",
+        ] {
+            fs::write(game_root.join(bin), b"MZ").unwrap();
+        }
+
+        // Base INIs with secret + user path for redaction check
+        fs::write(
+            game_root.join("Starfield.ini"),
+            "[General]\nsLanguage=en\napi_key=sk-1234567890abcdefghij1234\n",
+        )
+        .unwrap();
+        fs::write(
+            data_dir.join("SFSE/sfse.ini"),
+            "[Debug]\nWriteMinidumps=1\nLogDir=C:\\Users\\Alice\\Logs\n",
+        )
+        .unwrap();
+
+        // BA2 & Address Library
+        fs::write(data_dir.join("Test - Main.ba2"), vec![0u8; 64]).unwrap();
+        fs::write(
+            data_dir.join("SFSE/Plugins/versionlib-1-16-244-0.bin"),
+            b"ADDRLIB",
+        )
+        .unwrap();
+
+        // Recursive SFSE plugins & configs (depth 4 included, depth 5 excluded)
+        fs::write(data_dir.join("SFSE/Plugins/AISS/Nested.dll"), b"MZ").unwrap();
+        fs::write(
+            data_dir.join("SFSE/Plugins/OSF/Settings/schemas/mod.json"),
+            "{\"id\":\"mod\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            data_dir.join("SFSE/Plugins/TooDeep/a/b/c/d.json"),
+            "{}\n",
+        )
+        .unwrap();
+
+        // Compact INI/TOML settings + >64KB + binary guards
+        fs::write(
+            data_dir.join("SFSE/Plugins/SafeSave.ini"),
+            "[General]\nbEnabled = 0\nsPath = C:\\Users\\Alice\\Saves\n",
+        )
+        .unwrap();
+        fs::write(
+            data_dir.join("SFSE/Plugins/SF-LongerNames.toml"),
+            "[Global]\nmaxNameLength = 250\n",
+        )
+        .unwrap();
+        let huge_ini = format!("[Big]\n{}\n", "k = 1\n".repeat(12_000));
+        assert!(huge_ini.len() > 64 * 1024);
+        fs::write(data_dir.join("SFSE/Plugins/Huge.ini"), huge_ini).unwrap();
+        fs::write(
+            data_dir.join("SFSE/Plugins/Binary.ini"),
+            b"[Bin]\x00val=1\n",
+        )
+        .unwrap();
+
+        // Expanded tracked_dirs
+        fs::write(data_dir.join("Geometries/mesh.geo"), b"GEO").unwrap();
+        fs::write(data_dir.join("Materials/mat.mat"), b"MAT").unwrap();
+        fs::write(data_dir.join("Vis/cell.uvd"), b"VIS").unwrap();
+        fs::write(data_dir.join("Seq/anim.seq"), b"SEQ").unwrap();
+        fs::write(data_dir.join("LODSettings/planet.lod"), b"LOD").unwrap();
+
+        let layout = build_direct_layout(&game_root, &docs_root);
+        let privacy = PrivacyConfig {
+            scrub_usernames: true,
+            extra_redact_terms: Vec::new(),
+        };
+        let before = env_snapshot::build_environment_snapshot(Some(&game_root), &layout, &privacy);
+        let snap = &before.snapshot;
+
+        assert!(before.redacted_ini);
+        assert_eq!(snap.ba2_archives.len(), 1);
+        assert_eq!(snap.ba2_archives[0].filename, "Test - Main.ba2");
+        assert_eq!(snap.ba2_archives[0].size_bytes, 64);
+
+        let root_names: Vec<&str> = snap
+            .game_root_dlls
+            .iter()
+            .map(|d| d.filename.as_str())
+            .collect();
+        assert_eq!(root_names.len(), 7);
+        assert!(!root_names.contains(&"Qt5Core.dll"));
+
+        assert_eq!(snap.address_library_files.len(), 1);
+        assert_eq!(
+            snap.address_library_files[0].filename,
+            "versionlib-1-16-244-0.bin"
+        );
+
+        let base_ini = snap.ini_starfield_base.as_ref().unwrap();
+        assert_eq!(
+            base_ini["General"]["api_key"], "<REDACTED>",
+            "secret in Starfield.ini must be redacted"
+        );
+        let sfse_ini = snap.ini_sfse.as_ref().unwrap();
+        assert_eq!(
+            sfse_ini["Debug"]["LogDir"],
+            "C:\\Users\\<USER>\\Logs"
+        );
+
+        assert!(snap
+            .sfse_dll_plugins
+            .iter()
+            .any(|d| d.name == "AISS/Nested.dll"));
+        assert!(snap
+            .sfse_plugin_configs
+            .iter()
+            .any(|c| c.name == "OSF/Settings/schemas/mod.json"));
+        assert!(!snap
+            .sfse_plugin_configs
+            .iter()
+            .any(|c| c.name == "TooDeep/a/b/c/d.json"));
+
+        let safe_save = snap
+            .sfse_plugin_configs
+            .iter()
+            .find(|c| c.name == "SafeSave.ini")
+            .unwrap();
+        let safe_settings = safe_save.settings.as_ref().unwrap();
+        assert_eq!(safe_settings["General.bEnabled"], "0");
+        assert_eq!(
+            safe_settings["General.sPath"],
+            "C:\\Users\\<USER>\\Saves"
+        );
+
+        let toml_cfg = snap
+            .sfse_plugin_configs
+            .iter()
+            .find(|c| c.name == "SF-LongerNames.toml")
+            .unwrap();
+        assert_eq!(
+            toml_cfg.settings.as_ref().unwrap()["Global.maxNameLength"],
+            "250"
+        );
+
+        assert!(snap
+            .sfse_plugin_configs
+            .iter()
+            .find(|c| c.name == "Huge.ini")
+            .unwrap()
+            .settings
+            .is_none());
+        assert!(snap
+            .sfse_plugin_configs
+            .iter()
+            .find(|c| c.name == "Binary.ini")
+            .unwrap()
+            .settings
+            .is_none());
+
+        for expected in [
+            "Geometries/mesh.geo",
+            "Materials/mat.mat",
+            "Vis/cell.uvd",
+            "Seq/anim.seq",
+            "LODSettings/planet.lod",
+        ] {
+            assert!(
+                snap.loose_tracked_files.iter().any(|f| f.path == expected),
+                "missing expanded tracked file {}",
+                expected
+            );
+        }
+
+        // Mutate BA2 size and SafeSave.ini setting, then diff
+        fs::write(data_dir.join("Test - Main.ba2"), vec![0u8; 128]).unwrap();
+        fs::write(
+            data_dir.join("SFSE/Plugins/SafeSave.ini"),
+            "[General]\nbEnabled = 1\nsPath = C:\\Users\\Alice\\Saves\n",
+        )
+        .unwrap();
+        let after = env_snapshot::build_environment_snapshot(Some(&game_root), &layout, &privacy);
+        let diff = env_snapshot::compare_env_snapshots(&before.snapshot, &after.snapshot);
+        assert_eq!(
+            diff.ba2_archives_changed,
+            vec!["MODIFIED: Test - Main.ba2 (resized 64 -> 128 bytes)".to_string()]
+        );
+        assert_eq!(
+            diff.sfse_config_settings_changed,
+            vec!["MODIFIED: SafeSave.ini [General.bEnabled]: 0 -> 1".to_string()]
+        );
+    }
+
+    #[test]
+    fn legacy_env_snapshot_json_deserializes_for_diff() {
+        let legacy_json = r#"{
+            "schema_version": 2,
+            "mod_manager": "direct",
+            "active_profile": null,
+            "starfield_exe_version": "1.16.244.0",
+            "managed_mod_names": [],
+            "plugins_txt_entries": ["*ModA.esm"],
+            "starfield_ccc_entries": [],
+            "data_plugin_files": [
+                { "name": "ModA.esm", "source": "MyGamesData", "bytes": 1024, "mtime": "2026-12-16T00:00:00Z" }
+            ],
+            "sfse_dll_plugins": [],
+            "sfse_plugin_configs": [],
+            "loose_tracked_files": [],
+            "loose_summary_only_counts": {},
+            "ini_custom_relevant": null,
+            "ini_prefs_relevant": null,
+            "ini_engine_fixes": null
+        }"#;
+
+        let prev: env_snapshot::EnvironmentSnapshot = serde_json::from_str(legacy_json).unwrap();
+        assert!(!prev.my_games_data_is_junction_to_game_data);
+        assert!(prev.vortex_manifests.is_empty());
+        assert!(prev.ba2_archives.is_empty());
+
+        let mut curr = prev.clone();
+        curr.mod_manager = ModManagerKind::Vortex;
+        curr.managed_mod_names.push("VortexModA".to_string());
+        let diff = env_snapshot::compare_env_snapshots(&prev, &curr);
+        assert_eq!(
+            diff.managed_mods_changed,
+            vec!["ADDED: VortexModA".to_string()]
+        );
+    }
 }

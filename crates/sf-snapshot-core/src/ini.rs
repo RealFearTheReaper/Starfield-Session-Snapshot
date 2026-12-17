@@ -84,6 +84,60 @@ pub fn parse_ini_or_toml_kv(
     Some(parse_ini_str(&raw, &[], default_section, privacy))
 }
 
+pub fn parse_compact_ini_or_toml_settings(
+    path: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+    max_value_chars: usize,
+    privacy: &PrivacyConfig,
+) -> Option<(BTreeMap<String, String>, bool)> {
+    let len = fs::metadata(path).ok()?.len();
+    if len == 0 || len > max_bytes || max_entries == 0 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    if bytes
+        .iter()
+        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
+    {
+        return None;
+    }
+
+    let lossy = String::from_utf8_lossy(&bytes);
+    let text = lossy.strip_prefix('\u{FEFF}').unwrap_or(&lossy);
+    let parsed = parse_ini_str(text, &[], "root", privacy);
+
+    let mut out = BTreeMap::new();
+    'outer: for (sec, entries) in parsed.sections {
+        for (k, v) in entries {
+            let flat_key = if sec == "root" {
+                k
+            } else {
+                format!("{}.{}", sec, k)
+            };
+            let flat_val = if v.chars().count() > max_value_chars {
+                let prefix: String = v.chars().take(max_value_chars).collect();
+                format!("{}...", prefix)
+            } else {
+                v
+            };
+            out.insert(flat_key, flat_val);
+            if out.len() >= max_entries {
+                break 'outer;
+            }
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some((out, parsed.redacted))
+    }
+}
+
 pub fn merge_ini_case_insensitive(
     base: Option<ParsedIni>,
     override_ini: Option<ParsedIni>,

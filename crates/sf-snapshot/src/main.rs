@@ -14,8 +14,8 @@ use sf_snapshot_core::retention::list_sessions;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use sysinfo::{ProcessesToUpdate, System};
+use std::sync::{Arc, Mutex, OnceLock};
+use sysinfo::System;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -132,7 +132,7 @@ fn main() {
 
     if cli.collect {
         let mut sys = System::new();
-        sys.refresh_processes(ProcessesToUpdate::All, true);
+        watcher::refresh_process_names(&mut sys);
         let watched = watcher::snapshot_watched_processes(&sys, &cfg.watcher.watched_processes);
         let req = CollectRequest {
             trigger_source: "cli".to_string(),
@@ -203,7 +203,7 @@ fn main() {
         }
         let started_utc = chrono::Utc::now();
         let mut sys = System::new();
-        sys.refresh_processes(ProcessesToUpdate::All, true);
+        watcher::refresh_process_names(&mut sys);
         let watched = watcher::snapshot_watched_processes(&sys, &cfg.watcher.watched_processes);
 
         let status = Command::new(&cli.wrap_cmd[0])
@@ -240,10 +240,23 @@ fn main() {
     let paused = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
 
+    let gui_ctx: Arc<OnceLock<eframe::egui::Context>> = Arc::new(OnceLock::new());
+    let on_state_change: Option<Arc<dyn Fn() + Send + Sync>> = if cli.watch {
+        None
+    } else {
+        let gui_ctx_cb = Arc::clone(&gui_ctx);
+        Some(Arc::new(move || {
+            if let Some(ctx) = gui_ctx_cb.get() {
+                ctx.request_repaint();
+            }
+        }))
+    };
+
     let handle = watcher::spawn_watcher_thread(
         Arc::clone(&shared),
         Arc::clone(&paused),
         Arc::clone(&shutdown),
+        on_state_change,
     );
 
     if cli.watch {
@@ -265,24 +278,28 @@ fn main() {
             .with_inner_size([900.0, 620.0])
             .with_min_inner_size([720.0, 460.0])
             .with_icon(app_icon)
-            .with_visible(start_visible),
+            .with_visible(start_visible)
+            .with_active(start_visible),
         ..Default::default()
     };
 
     let app_shared = Arc::clone(&shared);
     let app_paused = Arc::clone(&paused);
     let app_shutdown = Arc::clone(&shutdown);
+    let app_gui_ctx = Arc::clone(&gui_ctx);
 
     let _ = eframe::run_native(
         "Starfield Session Snapshot",
         native_options,
         Box::new(move |cc| {
+            let _ = app_gui_ctx.set(cc.egui_ctx.clone());
             Ok(Box::new(gui::SnapshotApp::new(
                 cc.egui_ctx.clone(),
                 app_shared,
                 app_paused,
                 app_shutdown,
                 tray,
+                start_visible,
             )))
         }),
     );

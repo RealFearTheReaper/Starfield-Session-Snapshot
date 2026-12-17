@@ -104,19 +104,42 @@ pub fn acquire_single_instance_lock() -> Option<InstanceLock> {
     Some(InstanceLock { _file: file })
 }
 
+pub fn refresh_process_names(sys: &mut System) {
+    #[cfg(windows)]
+    {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing(),
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing()
+                .with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
+        );
+    }
+}
+
 fn find_starfield_pid(sys: &System) -> Option<u32> {
     for (pid, proc_) in sys.processes() {
         let name = proc_.name().to_string_lossy().to_ascii_lowercase();
         if name == "starfield.exe" || name == "starfield" {
             return Some(pid.as_u32());
         }
-        // Under Linux/Proton, Starfield.exe may appear in the command line of wine64-preloader
-        if proc_
-            .cmd()
-            .iter()
-            .any(|arg| arg.to_string_lossy().to_ascii_lowercase().contains("starfield.exe"))
+        #[cfg(not(windows))]
         {
-            return Some(pid.as_u32());
+            // Under Linux/Proton, Starfield.exe may appear in the command line of wine64-preloader
+            if proc_
+                .cmd()
+                .iter()
+                .any(|arg| arg.to_string_lossy().to_ascii_lowercase().contains("starfield.exe"))
+            {
+                return Some(pid.as_u32());
+            }
         }
     }
     None
@@ -220,7 +243,7 @@ pub fn trigger_manual_collection(
     };
 
     let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
+    refresh_process_names(&mut sys);
     let watched = snapshot_watched_processes(&sys, &cfg.watcher.watched_processes);
 
     let req = CollectRequest {
@@ -324,8 +347,14 @@ pub fn spawn_watcher_thread(
     shared: Arc<Mutex<SharedWatcherState>>,
     paused: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    on_state_change: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
+        let notify = || {
+            if let Some(ref cb) = on_state_change {
+                cb();
+            }
+        };
         let mut sys = System::new();
         while !shutdown.load(Ordering::Relaxed) {
             let poll_secs = {
@@ -334,17 +363,23 @@ pub fn spawn_watcher_thread(
             };
 
             if paused.load(Ordering::Relaxed) {
-                {
+                let transitioned = {
                     let mut st = shared.lock().unwrap();
                     if st.status != WatcherStatus::Paused {
                         st.status = WatcherStatus::Paused;
+                        true
+                    } else {
+                        false
                     }
+                };
+                if transitioned {
+                    notify();
                 }
                 thread::sleep(Duration::from_secs(1));
                 continue;
             }
 
-            sys.refresh_processes(ProcessesToUpdate::All, true);
+            refresh_process_names(&mut sys);
             if let Some(pid) = find_starfield_pid(&sys) {
                 let started_utc = Utc::now();
                 let watched_names = {
@@ -353,12 +388,13 @@ pub fn spawn_watcher_thread(
                     st.push_log(format!("Detected Starfield (PID {}). Watching for exit...", pid));
                     st.config.watcher.watched_processes.clone()
                 };
+                notify();
                 let watched_states = snapshot_watched_processes(&sys, &watched_names);
 
                 // Poll lightly until Starfield exits
                 while !shutdown.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_secs(2));
-                    sys.refresh_processes(ProcessesToUpdate::All, true);
+                    refresh_process_names(&mut sys);
                     if find_starfield_pid(&sys).is_none() {
                         break;
                     }
@@ -378,6 +414,7 @@ pub fn spawn_watcher_thread(
                     ));
                     st.config.clone()
                 };
+                notify();
 
                 let req = CollectRequest {
                     trigger_source: "watcher_on_exit".to_string(),
@@ -388,55 +425,67 @@ pub fn spawn_watcher_thread(
 
                 match run_collection(&cfg, &req) {
                     Ok(outcome) => {
-                        let mut st = shared.lock().unwrap();
-                        st.status = WatcherStatus::Idle;
-                        st.sessions_dirty = true;
-                        if outcome.skipped {
-                            st.push_log(
-                                outcome
-                                    .skip_reason
-                                    .unwrap_or_else(|| "Skipped (no new log changes).".to_string()),
-                            );
-                        } else {
-                            let telem = outcome
-                                .session_dir
-                                .as_deref()
-                                .map(read_session_telemetry)
-                                .unwrap_or_default();
-                            let extra_tag = match (telem.papyrus_full_log, telem.jsonl_files.len()) {
-                                (true, j) if j > 0 => format!(", full Papyrus + {} .jsonl", j),
-                                (true, _) => ", full Papyrus".to_string(),
-                                (false, j) if j > 0 => format!(", {} .jsonl", j),
-                                _ => String::new(),
-                            };
-                            st.push_log(format!(
-                                "Captured {} (crashes: {}, papyrus: {}, media: {}{})",
-                                outcome.session_id.as_deref().unwrap_or("session"),
-                                outcome.crash_count,
-                                outcome.papyrus_errors,
-                                outcome.media_count,
-                                extra_tag
-                            ));
+                        {
+                            let mut st = shared.lock().unwrap();
+                            st.status = WatcherStatus::Idle;
+                            st.sessions_dirty = true;
+                            if outcome.skipped {
+                                st.push_log(
+                                    outcome
+                                        .skip_reason
+                                        .unwrap_or_else(|| "Skipped (no new log changes).".to_string()),
+                                );
+                            } else {
+                                let telem = outcome
+                                    .session_dir
+                                    .as_deref()
+                                    .map(read_session_telemetry)
+                                    .unwrap_or_default();
+                                let extra_tag = match (telem.papyrus_full_log, telem.jsonl_files.len()) {
+                                    (true, j) if j > 0 => format!(", full Papyrus + {} .jsonl", j),
+                                    (true, _) => ", full Papyrus".to_string(),
+                                    (false, j) if j > 0 => format!(", {} .jsonl", j),
+                                    _ => String::new(),
+                                };
+                                st.push_log(format!(
+                                    "Captured {} (crashes: {}, papyrus: {}, media: {}{})",
+                                    outcome.session_id.as_deref().unwrap_or("session"),
+                                    outcome.crash_count,
+                                    outcome.papyrus_errors,
+                                    outcome.media_count,
+                                    extra_tag
+                                ));
+                            }
                         }
+                        notify();
                     }
                     Err(e) => {
-                        let mut st = shared.lock().unwrap();
-                        let msg = format!("Collection failed: {}", e);
-                        st.status = WatcherStatus::Error(msg.clone());
-                        st.push_log(msg);
+                        {
+                            let mut st = shared.lock().unwrap();
+                            let msg = format!("Collection failed: {}", e);
+                            st.status = WatcherStatus::Error(msg.clone());
+                            st.push_log(msg);
+                        }
+                        notify();
                     }
                 }
 
                 thread::sleep(Duration::from_secs(3));
             } else {
-                {
+                let transitioned = {
                     let mut st = shared.lock().unwrap();
                     if matches!(st.status, WatcherStatus::Paused | WatcherStatus::GameRunning { .. }) {
                         st.status = WatcherStatus::Idle;
+                        true
+                    } else {
+                        false
                     }
+                };
+                if transitioned {
+                    notify();
                 }
                 for _ in 0..poll_secs {
-                    if shutdown.load(Ordering::Relaxed) {
+                    if shutdown.load(Ordering::Relaxed) || paused.load(Ordering::Relaxed) {
                         break;
                     }
                     thread::sleep(Duration::from_secs(1));
@@ -448,7 +497,11 @@ pub fn spawn_watcher_thread(
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_process_target;
+    use super::{
+        find_starfield_pid, normalize_process_target, refresh_process_names,
+        snapshot_watched_processes,
+    };
+    use sysinfo::System;
 
     #[test]
     fn test_normalize_process_target_handles_full_paths_and_names() {
@@ -458,5 +511,33 @@ mod tests {
         );
         assert_eq!(normalize_process_target("/usr/bin/helper"), "helper");
         assert_eq!(normalize_process_target("CompanionApp"), "CompanionApp");
+    }
+
+    #[test]
+    fn test_refresh_process_names_populates_current_process() {
+        let mut sys = System::new();
+        refresh_process_names(&mut sys);
+        assert!(
+            !sys.processes().is_empty(),
+            "expected at least one running process after refresh_process_names"
+        );
+
+        let self_exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .expect("current test executable should have a filename");
+        let sentinel = "definitely_nonexistent_sf_snapshot_sentinel_9f8e7d.exe".to_string();
+
+        let watched = snapshot_watched_processes(&sys, &[self_exe.clone(), sentinel.clone()]);
+        assert_eq!(
+            watched.get(&self_exe),
+            Some(&true),
+            "expected current test process '{}' to be detected via refresh_process_names",
+            self_exe
+        );
+        assert_eq!(watched.get(&sentinel), Some(&false));
+
+        // Smoke check find_starfield_pid does not panic on minimal process refresh
+        let _ = find_starfield_pid(&sys);
     }
 }

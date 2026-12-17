@@ -1,10 +1,17 @@
 use crate::config::{AppConfig, ModManagerKind};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const STARFIELD_STEAM_APP_ID: &str = "1716740";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VortexManifestRef {
+    pub path: PathBuf,
+    pub scope: String, // "game_root", "data", or "explicit"
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredEnvironment {
@@ -17,7 +24,111 @@ pub struct DiscoveredEnvironment {
     pub detected_mod_manager: ModManagerKind,
     pub mo2_instance_dir: Option<PathBuf>,
     pub vortex_deployment_json: Option<PathBuf>,
+    #[serde(default)]
+    pub vortex_manifests: Vec<VortexManifestRef>,
     pub media_dirs: Vec<PathBuf>,
+}
+
+fn is_vortex_deployment_manifest_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("vortex.deployment") && lower.ends_with(".json")
+}
+
+fn canonical_path_key(path: &Path) -> String {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = canon.to_string_lossy();
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s.into_owned()
+    }
+}
+
+pub fn discover_vortex_manifests(
+    game_root: &Path,
+    explicit_path: Option<&Path>,
+) -> Vec<VortexManifestRef> {
+    let mut manifests = Vec::new();
+    let mut seen_canon = BTreeSet::new();
+
+    let scan_dir = |dir: &Path,
+                    scope: &str,
+                    manifests: &mut Vec<VortexManifestRef>,
+                    seen_canon: &mut BTreeSet<String>| {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_vortex_deployment_manifest_name(fname)
+                    && seen_canon.insert(canonical_path_key(&p))
+                {
+                    manifests.push(VortexManifestRef {
+                        path: p,
+                        scope: scope.to_string(),
+                    });
+                }
+            }
+        }
+    };
+
+    // Scan game_root and game_root/Data before explicit_path so standard paths keep their scope
+    scan_dir(game_root, "game_root", &mut manifests, &mut seen_canon);
+    let data_dir = game_root.join("Data");
+    if data_dir.is_dir() {
+        scan_dir(&data_dir, "data", &mut manifests, &mut seen_canon);
+    }
+
+    if let Some(ep) = explicit_path {
+        if ep.is_file() && seen_canon.insert(canonical_path_key(ep)) {
+            let game_root_key = canonical_path_key(game_root);
+            let data_dir_key = canonical_path_key(&data_dir);
+            let scope = match ep.parent().map(canonical_path_key) {
+                Some(ref pk) if *pk == game_root_key => "game_root",
+                Some(ref pk) if data_dir.exists() && *pk == data_dir_key => "data",
+                _ => "explicit",
+            };
+            manifests.push(VortexManifestRef {
+                path: ep.to_path_buf(),
+                scope: scope.to_string(),
+            });
+        }
+    }
+
+    manifests.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "game_root" => 0u8,
+            "data" => 1u8,
+            _ => 2u8,
+        };
+        let fname_a = a
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let fname_b = b
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        rank(&a.scope)
+            .cmp(&rank(&b.scope))
+            .then_with(|| fname_a.cmp(&fname_b))
+            .then_with(|| {
+                a.path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .cmp(&b.path.to_string_lossy().to_ascii_lowercase())
+            })
+    });
+
+    manifests
 }
 
 fn parse_vdf_library_paths(vdf_path: &Path) -> Vec<PathBuf> {
@@ -224,24 +335,38 @@ pub fn discover_environment(cfg: &AppConfig) -> DiscoveredEnvironment {
                 .filter(|p| p.join("ModOrganizer.ini").exists())
         });
 
-    // Detect Vortex deployment manifest
-    let vortex_deployment_json = cfg
+    // Detect Vortex deployment manifests (game_root + Data/vortex.deployment*.json + explicit override)
+    let explicit_vortex = cfg
         .mod_manager
         .vortex_deployment_json
-        .clone()
-        .filter(|p| p.exists())
+        .as_deref()
+        .filter(|p| p.is_file());
+    let vortex_manifests = if let Some(ref gr) = game_root {
+        discover_vortex_manifests(gr, explicit_vortex)
+    } else if let Some(ep) = explicit_vortex {
+        vec![VortexManifestRef {
+            path: ep.to_path_buf(),
+            scope: "explicit".to_string(),
+        }]
+    } else {
+        Vec::new()
+    };
+
+    let vortex_deployment_json = explicit_vortex
+        .map(|p| p.to_path_buf())
         .or_else(|| {
-            game_root
-                .as_ref()
-                .map(|g| g.join("Data").join("vortex.deployment.json"))
-                .filter(|p| p.exists())
+            vortex_manifests
+                .iter()
+                .find(|m| m.scope == "data")
+                .or_else(|| vortex_manifests.first())
+                .map(|m| m.path.clone())
         });
 
     let detected_mod_manager = match cfg.mod_manager.kind {
         ModManagerKind::Auto => {
             if mo2_instance_dir.is_some() {
                 ModManagerKind::Mo2
-            } else if vortex_deployment_json.is_some() {
+            } else if !vortex_manifests.is_empty() || vortex_deployment_json.is_some() {
                 ModManagerKind::Vortex
             } else {
                 ModManagerKind::Direct
@@ -280,6 +405,7 @@ pub fn discover_environment(cfg: &AppConfig) -> DiscoveredEnvironment {
         detected_mod_manager,
         mo2_instance_dir,
         vortex_deployment_json,
+        vortex_manifests,
         media_dirs,
     }
 }

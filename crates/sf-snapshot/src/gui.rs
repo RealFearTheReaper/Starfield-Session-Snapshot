@@ -66,46 +66,130 @@ const DANGER_SUBTLE_BORDER: egui::Color32 = egui::Color32::from_rgb(136, 56, 66)
 const WIDE_BREAKPOINT: f32 = 1060.0;
 
 #[cfg(windows)]
-fn bring_window_to_front_native() {
+fn find_own_main_hwnd() -> isize {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "user32")]
     extern "system" {
-        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
-        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
-        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn FindWindowExW(
+            hwnd_parent: isize,
+            hwnd_child_after: isize,
+            lpsz_class: *const u16,
+            lpsz_window: *const u16,
+        ) -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
     }
 
-    const SW_SHOW: i32 = 5;
-    const SW_RESTORE: i32 = 9;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
     let title: Vec<u16> = OsStr::new("Starfield Session Snapshot")
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if hwnd != 0 {
-            ShowWindow(hwnd, SW_SHOW);
-            ShowWindow(hwnd, SW_RESTORE);
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut prev = 0isize;
+    loop {
+        let hwnd = unsafe { FindWindowExW(0, prev, std::ptr::null(), title.as_ptr()) };
+        if hwnd == 0 {
+            return 0;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == self_pid {
+            return hwnd;
+        }
+        prev = hwnd;
+    }
+}
+
+#[cfg(windows)]
+fn native_window_is_visible_and_unminimized() -> Option<bool> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+    }
+
+    let hwnd = find_own_main_hwnd();
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe { Some(IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0) }
+}
+
+#[cfg(not(windows))]
+fn native_window_is_visible_and_unminimized() -> Option<bool> {
+    None
+}
+
+#[cfg(windows)]
+fn set_window_cloaked_native(cloaked: bool) -> bool {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const i32,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_CLOAK: u32 = 13;
+    let hwnd = find_own_main_hwnd();
+    if hwnd == 0 {
+        return false;
+    }
+    let val = i32::from(cloaked);
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const val).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    hr >= 0
+}
+
+#[cfg(not(windows))]
+fn set_window_cloaked_native(_cloaked: bool) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn focus_window_foreground_native() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+
+    let hwnd = find_own_main_hwnd();
+    if hwnd != 0 {
+        unsafe {
             SetForegroundWindow(hwnd);
         }
     }
 }
 
 #[cfg(not(windows))]
-fn bring_window_to_front_native() {}
+fn focus_window_foreground_native() {}
 
 fn show_and_focus_window(ctx: &egui::Context) {
-    bring_window_to_front_native();
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     ctx.request_repaint();
+    ctx.request_repaint_after(Duration::from_millis(50));
 }
 
 fn apply_starfield_theme(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.global_style()).clone();
 
     // Instrument-grade spacing & 300ms tooltip warm-up delay
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -121,7 +205,7 @@ fn apply_starfield_theme(ctx: &egui::Context) {
     visuals.window_fill = BG_MODAL;
     visuals.extreme_bg_color = BG_INPUT;
     visuals.faint_bg_color = BG_SURFACE;
-    visuals.code_bg_color = BG_INPUT;
+    visuals.code.bg_color = BG_INPUT;
 
     visuals.window_corner_radius = egui::CornerRadius::same(10);
     visuals.window_stroke = egui::Stroke::new(1.0_f32, BORDER_STRONG);
@@ -167,7 +251,7 @@ fn apply_starfield_theme(ctx: &egui::Context) {
     visuals.widgets.open.corner_radius = egui::CornerRadius::same(6);
 
     style.visuals = visuals;
-    ctx.set_style(style);
+    ctx.set_global_style(style);
 }
 
 fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -457,8 +541,8 @@ fn middle_truncate(s: &str, max_chars: usize) -> String {
 }
 
 fn render_modal_scrim(ctx: &egui::Context, id: &str) {
-    let screen = ctx.screen_rect();
-    egui::Area::new(egui::Id::new(id))
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique(id))
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
@@ -494,6 +578,12 @@ pub struct SnapshotApp {
     shared: Arc<Mutex<SharedWatcherState>>,
     paused: Arc<AtomicBool>,
     tray: Option<TrayController>,
+    window_visible: bool,
+    pending_initial_hide: bool,
+    cloaked_for_initial_hide: bool,
+    restore_repaints_remaining: u8,
+    focus_pending_after_show: bool,
+    show_window_requested: Arc<AtomicBool>,
     tab: Tab,
     discovered: DiscoveredEnvironment,
     sessions: Vec<SessionRecord>,
@@ -515,14 +605,17 @@ impl SnapshotApp {
         paused: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
         tray: Option<TrayController>,
+        start_visible: bool,
     ) -> Self {
         apply_starfield_theme(&egui_ctx);
+        let show_window_requested = Arc::new(AtomicBool::new(false));
 
         if let Some(ref tc) = tray {
             let ids = tc.ids.clone();
             let shared_bg = Arc::clone(&shared);
             let paused_bg = Arc::clone(&paused);
             let shutdown_bg = Arc::clone(&shutdown);
+            let show_req_menu = Arc::clone(&show_window_requested);
             let ctx_bg = egui_ctx.clone();
 
             // Dedicated blocking menu-event thread: works even when window is hidden on Windows!
@@ -540,7 +633,8 @@ impl SnapshotApp {
                                 std::process::exit(0);
                             }
                             TrayAction::OpenGui => {
-                                show_and_focus_window(&ctx_bg);
+                                show_req_menu.store(true, Ordering::Release);
+                                ctx_bg.request_repaint();
                             }
                             TrayAction::OpenFolder => {
                                 let out = {
@@ -561,18 +655,24 @@ impl SnapshotApp {
                                 ctx_bg.request_repaint();
                             }
                             TrayAction::CollectNow => {
-                                let already_collecting = matches!(
-                                    shared_bg.lock().unwrap().status,
-                                    WatcherStatus::Collecting
-                                );
-                                if !already_collecting {
-                                    let show_pop =
-                                        shared_bg.lock().unwrap().config.watcher.show_collect_popup;
-                                    if show_pop {
-                                        shared_bg.lock().unwrap().collect_popup =
-                                            CollectPopupState::Running;
-                                        show_and_focus_window(&ctx_bg);
+                                let show_pop = {
+                                    let mut st = shared_bg.lock().unwrap();
+                                    if matches!(st.status, WatcherStatus::Collecting) {
+                                        None
+                                    } else {
+                                        st.status = WatcherStatus::Collecting;
+                                        let show = st.config.watcher.show_collect_popup;
+                                        if show {
+                                            st.collect_popup = CollectPopupState::Running;
+                                        }
+                                        Some(show)
                                     }
+                                };
+                                if let Some(show_pop) = show_pop {
+                                    if show_pop {
+                                        show_req_menu.store(true, Ordering::Release);
+                                    }
+                                    ctx_bg.request_repaint();
                                     let s = Arc::clone(&shared_bg);
                                     let c = ctx_bg.clone();
                                     std::thread::spawn(move || {
@@ -583,7 +683,8 @@ impl SnapshotApp {
                             }
                             TrayAction::BundleLatest => {
                                 shared_bg.lock().unwrap().pending_bundle_latest = true;
-                                show_and_focus_window(&ctx_bg);
+                                show_req_menu.store(true, Ordering::Release);
+                                ctx_bg.request_repaint();
                             }
                         }
                     }
@@ -592,11 +693,13 @@ impl SnapshotApp {
 
             // Double-click on tray icon restores the window even while hidden
             let ctx_icon = egui_ctx.clone();
+            let show_req_icon = Arc::clone(&show_window_requested);
             std::thread::spawn(move || {
                 let rx = TrayController::icon_receiver();
                 while let Ok(ev) = rx.recv() {
                     if matches!(ev, tray_icon::TrayIconEvent::DoubleClick { .. }) {
-                        show_and_focus_window(&ctx_icon);
+                        show_req_icon.store(true, Ordering::Release);
+                        ctx_icon.request_repaint();
                     }
                 }
             });
@@ -607,10 +710,21 @@ impl SnapshotApp {
             (st.config.clone(), d)
         };
         let zip_scrub_usernames = cfg.export.zip_scrub_usernames_default;
+        let cloaked_for_initial_hide = if !start_visible {
+            set_window_cloaked_native(true)
+        } else {
+            false
+        };
         let mut app = Self {
             shared,
             paused,
             tray,
+            window_visible: start_visible,
+            pending_initial_hide: !start_visible,
+            cloaked_for_initial_hide,
+            restore_repaints_remaining: 0,
+            focus_pending_after_show: false,
+            show_window_requested,
             tab: Tab::Sessions,
             discovered,
             sessions: Vec::new(),
@@ -624,7 +738,9 @@ impl SnapshotApp {
             bundle_picker: None,
             delete_confirm: None,
         };
-        app.refresh_sessions();
+        if start_visible {
+            app.refresh_sessions();
+        }
         app
     }
 
@@ -829,7 +945,7 @@ impl SnapshotApp {
             }
         }
 
-        if modal_open || ctx.wants_keyboard_input() {
+        if modal_open || ctx.egui_wants_keyboard_input() {
             return;
         }
 
@@ -876,7 +992,7 @@ impl SnapshotApp {
         } else if ctrl_4 {
             self.tab = Tab::Retention;
         } else if focus_filter && self.tab == Tab::Sessions && !self.sessions.is_empty() {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new("sessions_filter_input")));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sessions_filter_input")));
         } else if refresh {
             self.refresh_sessions();
             self.status_toast = format!("Refreshed {} session(s).", self.sessions.len());
@@ -1043,7 +1159,7 @@ impl SnapshotApp {
         let render_filter_controls = |ui: &mut egui::Ui, session_filter: &mut String| {
             ui.add(
                 egui::TextEdit::singleline(session_filter)
-                    .id(egui::Id::new("sessions_filter_input"))
+                    .id(egui::Id::unique("sessions_filter_input"))
                     .hint_text("Filter sessions… (Ctrl+F)")
                     .desired_width(180.0),
             )
@@ -2908,18 +3024,9 @@ impl SnapshotApp {
 }
 
 impl SnapshotApp {
-    pub(crate) fn render_ui(&mut self, ctx: &egui::Context) {
-        self.handle_tray_events(ctx);
+    pub(crate) fn run_logic_step(&mut self, ctx: &egui::Context) {
+        let mut show_now = self.show_window_requested.swap(false, Ordering::AcqRel);
 
-        // Hide to tray instead of exiting when user clicks window X
-        if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-
-        if self.shared.lock().unwrap().sessions_dirty {
-            self.refresh_sessions();
-        }
         let want_bundle = {
             let mut st = self.shared.lock().unwrap();
             let v = st.pending_bundle_latest;
@@ -2927,23 +3034,112 @@ impl SnapshotApp {
             v
         };
         if want_bundle {
+            show_now = true;
             self.bundle_latest();
         }
 
-        self.handle_keyboard_shortcuts(ctx);
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+
+        if show_now {
+            self.pending_initial_hide = false;
+            if self.cloaked_for_initial_hide {
+                self.cloaked_for_initial_hide = false;
+                set_window_cloaked_native(false);
+            }
+            self.window_visible = true;
+            self.restore_repaints_remaining = 3;
+            self.focus_pending_after_show = true;
+            show_and_focus_window(ctx);
+            if native_window_is_visible_and_unminimized() == Some(true) {
+                focus_window_foreground_native();
+                self.focus_pending_after_show = false;
+            }
+        } else if self.pending_initial_hide {
+            // eframe 0.38.1 unconditionally calls window.set_visible(true) in post_rendering()
+            // on Frame 1; immediately queue Visible(false) so --minimized launches stay hidden.
+            self.pending_initial_hide = false;
+            self.window_visible = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            if self.cloaked_for_initial_hide {
+                ctx.request_repaint();
+            }
+        } else if self.cloaked_for_initial_hide {
+            self.cloaked_for_initial_hide = false;
+            set_window_cloaked_native(false);
+        } else if !self.window_visible && !close_requested {
+            let os_restored = match native_window_is_visible_and_unminimized() {
+                Some(true) => true,
+                Some(false) => false,
+                None => ctx.input(|i| {
+                    (i.viewport().focused == Some(true)
+                        || i.events
+                            .iter()
+                            .any(|e| matches!(e, egui::Event::WindowFocused(true))))
+                        && i.viewport().focused != Some(false)
+                        && i.viewport().minimized != Some(true)
+                }),
+            };
+            if os_restored {
+                self.window_visible = true;
+                self.restore_repaints_remaining = 3;
+                ctx.request_repaint();
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+
+        self.handle_tray_events(ctx);
+
+        // Hide to tray instead of exiting when user clicks window X
+        if close_requested && self.tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.window_visible = false;
+            self.pending_initial_hide = false;
+            self.restore_repaints_remaining = 0;
+            self.focus_pending_after_show = false;
+            let mut st = self.shared.lock().unwrap();
+            if matches!(st.collect_popup, CollectPopupState::Finished { .. }) {
+                st.collect_popup = CollectPopupState::Hidden;
+            }
+        }
+    }
+
+    pub(crate) fn render_ui(&mut self, ui: &mut egui::Ui) {
+        // Guard against rendering or scheduling timers while hidden in the system tray
+        if !self.window_visible {
+            return;
+        }
+
+        let ctx = ui.ctx().clone();
+
+        if self.focus_pending_after_show && native_window_is_visible_and_unminimized() != Some(false) {
+            focus_window_foreground_native();
+            self.focus_pending_after_show = false;
+        }
+
+        if self.shared.lock().unwrap().sessions_dirty {
+            self.refresh_sessions();
+        }
+
+        self.handle_keyboard_shortcuts(&ctx);
 
         let collecting = self.is_collecting();
-        let repaint_ms = if collecting { 100 } else { 500 };
-        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+        if self.restore_repaints_remaining > 0 {
+            self.restore_repaints_remaining -= 1;
+            ctx.request_repaint_after(Duration::from_millis(32));
+        } else {
+            let repaint_ms = if collecting { 100 } else { 2000 };
+            ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+        }
 
-        egui::TopBottomPanel::top("top_bar")
+        egui::Panel::top("top_bar")
             .frame(
-                egui::Frame::side_top_panel(ctx.style().as_ref())
+                egui::Frame::side_top_panel(ui.style().as_ref())
                     .fill(BG_PANEL)
                     .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::symmetric(14, 9)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 // Row 1: App title (left) + Global actions (right)
                 ui.horizontal(|ui| {
                     ui.label(
@@ -2967,7 +3163,7 @@ impl SnapshotApp {
                             )
                             .on_disabled_hover_text("A snapshot collection is already in progress.");
                         if collect_btn.clicked() {
-                            self.trigger_collect_from_gui(ctx);
+                            self.trigger_collect_from_gui(&ctx);
                         }
 
                         let has_active = self.has_active_sessions();
@@ -3120,14 +3316,14 @@ impl SnapshotApp {
                 });
             });
 
-        egui::TopBottomPanel::bottom("status_bar")
+        egui::Panel::bottom("status_bar")
             .frame(
-                egui::Frame::side_top_panel(ctx.style().as_ref())
+                egui::Frame::side_top_panel(ui.style().as_ref())
                     .fill(BG_PANEL)
                     .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::symmetric(14, 6)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let last_msg = self.shared.lock().unwrap().last_message.clone();
                 let display = if !self.status_toast.is_empty() {
                     &self.status_toast
@@ -3159,11 +3355,11 @@ impl SnapshotApp {
 
         egui::CentralPanel::default()
             .frame(
-                egui::Frame::central_panel(ctx.style().as_ref())
+                egui::Frame::central_panel(ui.style().as_ref())
                     .fill(BG_CANVAS)
                     .inner_margin(egui::Margin::same(14)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let active_error = match &self.shared.lock().unwrap().status {
                     WatcherStatus::Error(msg) => Some(msg.clone()),
                     _ => None,
@@ -3244,7 +3440,7 @@ impl SnapshotApp {
                         self.tab = Tab::Setup;
                     }
                     if retry_now {
-                        self.trigger_collect_from_gui(ctx);
+                        self.trigger_collect_from_gui(&ctx);
                     }
                     if dismiss_err {
                         let mut st = self.shared.lock().unwrap();
@@ -3258,19 +3454,19 @@ impl SnapshotApp {
                 }
 
                 match self.tab {
-                    Tab::Sessions => self.ui_sessions_tab(ui, ctx),
+                    Tab::Sessions => self.ui_sessions_tab(ui, &ctx),
                     Tab::Setup => self.ui_setup_tab(ui),
                     Tab::Media => self.ui_media_tab(ui),
                     Tab::Retention => self.ui_retention_tab(ui),
                 }
             });
 
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
 
         // 1. Collect Progress & Verified Completion Modal
         let popup_state = self.shared.lock().unwrap().collect_popup.clone();
         if !matches!(popup_state, CollectPopupState::Hidden) {
-            render_modal_scrim(ctx, "collect_scrim");
+            render_modal_scrim(&ctx, "collect_scrim");
             let mut close_popup = false;
             let mut bundle_sid: Option<String> = None;
             let mut open_dir: Option<PathBuf> = None;
@@ -3297,7 +3493,7 @@ impl SnapshotApp {
                 .min_width(modal_w)
                 .max_width(modal_w)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
+                .show(&ctx, |ui| {
                     ui.set_width(inner_w);
                     if modal_header(ui, title, None, is_err_modal)
                         && matches!(popup_state, CollectPopupState::Finished { .. })
@@ -3491,7 +3687,7 @@ impl SnapshotApp {
                 self.tab = Tab::Setup;
             }
             if retry_collect {
-                self.trigger_collect_from_gui(ctx);
+                self.trigger_collect_from_gui(&ctx);
             } else if close_popup {
                 self.shared.lock().unwrap().collect_popup = CollectPopupState::Hidden;
             }
@@ -3499,7 +3695,7 @@ impl SnapshotApp {
 
         // 2. Privacy-Checked Export Shareable Bundle Modal
         if let Some(mut picker) = self.bundle_picker.take() {
-            render_modal_scrim(ctx, "bundle_scrim");
+            render_modal_scrim(&ctx, "bundle_scrim");
             let mut do_export = false;
             let mut keep_open = true;
             let modal_w = (screen.width() - 48.0).clamp(540.0, 620.0);
@@ -3517,7 +3713,7 @@ impl SnapshotApp {
                 .min_width(modal_w)
                 .max_width(modal_w)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
+                .show(&ctx, |ui| {
                     ui.set_width(inner_w);
                     if modal_header(
                         ui,
@@ -3733,7 +3929,7 @@ impl SnapshotApp {
 
         // 3. Destructive Delete Confirmation Modal
         if let Some(confirm) = self.delete_confirm.clone() {
-            render_modal_scrim(ctx, "delete_scrim");
+            render_modal_scrim(&ctx, "delete_scrim");
             let mut confirmed = false;
             let mut cancelled = false;
             let modal_w = (screen.width() - 48.0).clamp(460.0, 560.0);
@@ -3749,7 +3945,7 @@ impl SnapshotApp {
                 .min_width(modal_w)
                 .max_width(modal_w)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
+                .show(&ctx, |ui| {
                     ui.set_width(inner_w);
                     if modal_header(ui, "Delete Session Permanently?", None, true) {
                         cancelled = true;
@@ -3857,10 +4053,335 @@ impl SnapshotApp {
 }
 
 impl eframe::App for SnapshotApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.render_ui(ctx);
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        BG_CANVAS.to_normalized_gamma_f32()
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.run_logic_step(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_ui(ui);
     }
 }
 
 #[cfg(test)]
 mod ui_audit;
+
+#[cfg(test)]
+mod hidden_tray_tests {
+    use super::*;
+
+    fn test_raw_input(frame_idx: u32) -> egui::RawInput {
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 680.0));
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            time: Some(f64::from(frame_idx) * 0.1),
+            focused: true,
+            ..Default::default()
+        };
+        let vp = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        vp.native_pixels_per_point = Some(1.0);
+        vp.inner_rect = Some(screen_rect);
+        input
+    }
+
+    #[test]
+    fn test_hidden_window_fast_path_skips_rendering_and_preserves_sessions_dirty() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sf_snapshot_hidden_fast_path_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.paths.output_root = Some(tmp_dir.clone());
+        let shared = Arc::new(Mutex::new(SharedWatcherState::new(
+            cfg,
+            tmp_dir.join("config.toml"),
+        )));
+        let paused = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let ctx = egui::Context::default();
+        let mut app = SnapshotApp::new(
+            ctx.clone(),
+            Arc::clone(&shared),
+            paused,
+            shutdown,
+            None,
+            false,
+        );
+
+        assert!(!app.window_visible);
+        assert!(app.pending_initial_hide);
+        assert!(
+            shared.lock().unwrap().sessions_dirty,
+            "sessions_dirty should remain true when started minimized"
+        );
+
+        // Frame 0 (--minimized startup): emits ViewportCommand::Visible(false) once
+        // to counter eframe 0.38.1's post_rendering() show, renders zero shapes, preserves sessions_dirty.
+        let frame0_logic = ctx.run_logic(&test_raw_input(0), |ctx| {
+            app.run_logic_step(ctx);
+        });
+        assert!(!app.window_visible);
+        assert!(!app.pending_initial_hide);
+        assert!(
+            frame0_logic
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|cmds| cmds.contains(&egui::ViewportCommand::Visible(false))),
+            "Frame 0 on --minimized launch must emit ViewportCommand::Visible(false)"
+        );
+        let frame0_ui = ctx.run_ui(test_raw_input(0), |ui| {
+            app.render_ui(ui);
+        });
+        assert!(frame0_ui.shapes.is_empty());
+        assert!(shared.lock().unwrap().sessions_dirty);
+        frame0_ui.drop_without_applying_deltas();
+
+        // Frames 1..3 (steady-state hidden idle): zero viewport commands, zero shapes,
+        // sessions_dirty untouched, and repaint_delay == Duration::MAX (0% background CPU).
+        let mut settled_hidden_delay = Duration::ZERO;
+        for frame_idx in 1..4_u32 {
+            let input = test_raw_input(frame_idx);
+            let logic_out = ctx.run_logic(&input, |ctx| {
+                app.run_logic_step(ctx);
+            });
+            assert!(
+                !app.window_visible,
+                "hidden logic pass must keep window_visible=false (frame {})",
+                frame_idx
+            );
+            assert!(
+                logic_out
+                    .viewport_commands
+                    .get(&egui::ViewportId::ROOT)
+                    .is_none_or(|cmds| cmds.is_empty()),
+                "steady hidden idle logic pass must not emit viewport commands (frame {})",
+                frame_idx
+            );
+
+            let hidden_out = ctx.run_ui(input, |ui| {
+                app.render_ui(ui);
+            });
+            assert!(
+                hidden_out.shapes.is_empty(),
+                "hidden fast path must not render any panels or widgets (frame {})",
+                frame_idx
+            );
+            assert!(
+                shared.lock().unwrap().sessions_dirty,
+                "hidden fast path must preserve sessions_dirty=true for lazy refresh (frame {})",
+                frame_idx
+            );
+            settled_hidden_delay = hidden_out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(Duration::MAX);
+            hidden_out.drop_without_applying_deltas();
+        }
+        assert_eq!(
+            settled_hidden_delay,
+            Duration::MAX,
+            "settled hidden fast path must not schedule periodic background repaints"
+        );
+
+        // Flip window visible via tray wakeup atomic: run_logic_step restores visibility
+        // and emits Visible(true) + Minimized(false) + Focus, then run_ui renders panels,
+        // schedules short restore follow-up repaints, and eventually settles to 2000ms.
+        app.show_window_requested.store(true, Ordering::Release);
+        let wake_input = test_raw_input(4);
+        let wake_logic_out = ctx.run_logic(&wake_input, |ctx| {
+            app.run_logic_step(ctx);
+        });
+        assert!(app.window_visible);
+        let cmds = wake_logic_out
+            .viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .expect("tray wakeup should emit viewport commands");
+        assert!(cmds.iter().any(|c| matches!(c, egui::ViewportCommand::Visible(true))));
+        assert!(cmds.iter().any(|c| matches!(c, egui::ViewportCommand::Minimized(false))));
+        assert!(cmds.iter().any(|c| matches!(c, egui::ViewportCommand::Focus)));
+
+        let visible_out = ctx.run_ui(test_raw_input(5), |ui| {
+            app.run_logic_step(ui.ctx());
+            app.render_ui(ui);
+        });
+        assert!(app.window_visible);
+        assert!(
+            !visible_out.shapes.is_empty(),
+            "visible window should render UI panels"
+        );
+        let first_restore_delay = visible_out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert!(
+            first_restore_delay <= Duration::from_millis(50),
+            "first restore frame should schedule short follow-up repaint, got {:?}",
+            first_restore_delay
+        );
+        assert!(
+            !shared.lock().unwrap().sessions_dirty,
+            "visible frame should lazily refresh sessions and clear sessions_dirty"
+        );
+        visible_out.drop_without_applying_deltas();
+
+        // Drain the remaining restore follow-up frames and confirm calm 2000ms cadence returns.
+        let mut settled_visible_delay = Duration::ZERO;
+        for frame_idx in 6..10_u32 {
+            let out = ctx.run_ui(test_raw_input(frame_idx), |ui| {
+                app.run_logic_step(ui.ctx());
+                app.render_ui(ui);
+            });
+            settled_visible_delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(Duration::MAX);
+            out.drop_without_applying_deltas();
+        }
+        assert!(
+            settled_visible_delay >= Duration::from_millis(500)
+                && settled_visible_delay <= Duration::from_millis(2000),
+            "settled visible window should return to calm ~2000ms repaint, got {:?}",
+            settled_visible_delay
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_os_focus_event_restores_hidden_window_and_renders_ui() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sf_snapshot_os_focus_restore_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.paths.output_root = Some(tmp_dir.clone());
+        let shared = Arc::new(Mutex::new(SharedWatcherState::new(
+            cfg,
+            tmp_dir.join("config.toml"),
+        )));
+        let ctx = egui::Context::default();
+        let mut app = SnapshotApp::new(
+            ctx.clone(),
+            Arc::clone(&shared),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            false,
+        );
+
+        // Frame 0 initial hide + Frame 1 settled hidden
+        let _ = ctx.run_logic(&test_raw_input(0), |c| app.run_logic_step(c));
+        let _ = ctx.run_logic(&test_raw_input(1), |c| app.run_logic_step(c));
+        assert!(!app.window_visible);
+
+        // Stale WindowFocused(true) with viewport.focused == Some(false) must NOT unhide
+        let mut stale_input = test_raw_input(2);
+        stale_input.events.push(egui::Event::WindowFocused(true));
+        stale_input.focused = false;
+        stale_input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .focused = Some(false);
+        let _ = ctx.run_logic(&stale_input, |c| app.run_logic_step(c));
+        assert!(!app.window_visible);
+
+        // Real OS activation/restore (WindowFocused(true) + focused=true + minimized=false)
+        let mut focus_input = test_raw_input(3);
+        focus_input.events.push(egui::Event::WindowFocused(true));
+        let vp = focus_input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        vp.focused = Some(true);
+        vp.minimized = Some(false);
+        let _ = ctx.run_logic(&focus_input, |c| app.run_logic_step(c));
+        assert!(app.window_visible);
+
+        let vis_out = ctx.run_ui(test_raw_input(4), |ui| {
+            app.run_logic_step(ui.ctx());
+            app.render_ui(ui);
+        });
+        assert!(!vis_out.shapes.is_empty());
+        vis_out.drop_without_applying_deltas();
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_visible_close_to_tray_then_restore_cycle() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sf_snapshot_close_restore_cycle_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.paths.output_root = Some(tmp_dir.clone());
+        let shared = Arc::new(Mutex::new(SharedWatcherState::new(
+            cfg,
+            tmp_dir.join("config.toml"),
+        )));
+        let ctx = egui::Context::default();
+        let mut app = SnapshotApp::new(
+            ctx.clone(),
+            Arc::clone(&shared),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            true,
+        );
+        assert!(app.window_visible);
+
+        let initial_out = ctx.run_ui(test_raw_input(0), |ui| {
+            app.run_logic_step(ui.ctx());
+            app.render_ui(ui);
+        });
+        assert!(!initial_out.shapes.is_empty());
+        initial_out.drop_without_applying_deltas();
+
+        // Hide to tray and mark sessions_dirty
+        app.window_visible = false;
+        app.restore_repaints_remaining = 0;
+        shared.lock().unwrap().sessions_dirty = true;
+        let mut settled_hidden_delay = Duration::ZERO;
+        for frame_idx in 1..3_u32 {
+            let hidden_out = ctx.run_ui(test_raw_input(frame_idx), |ui| {
+                app.run_logic_step(ui.ctx());
+                app.render_ui(ui);
+            });
+            assert!(hidden_out.shapes.is_empty());
+            settled_hidden_delay = hidden_out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(Duration::MAX);
+            hidden_out.drop_without_applying_deltas();
+        }
+        assert_eq!(settled_hidden_delay, Duration::MAX);
+
+        // Restore via tray wakeup
+        app.show_window_requested.store(true, Ordering::Release);
+        let restored_out = ctx.run_ui(test_raw_input(3), |ui| {
+            app.run_logic_step(ui.ctx());
+            app.render_ui(ui);
+        });
+        assert!(app.window_visible);
+        assert!(!restored_out.shapes.is_empty());
+        assert!(!shared.lock().unwrap().sessions_dirty);
+        restored_out.drop_without_applying_deltas();
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

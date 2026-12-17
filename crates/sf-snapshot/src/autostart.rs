@@ -63,7 +63,7 @@ fn set_autostart_for_exe(exe: &Path, enabled: bool) -> Result<String, String> {
         .map(PathBuf::from)
         .ok_or_else(|| "Could not determine HOME directory".to_string())?;
     let agents_dir = home.join("Library/LaunchAgents");
-    let plist_path = agents_dir.join("com.kalgsto.starfield-session-snapshot.plist");
+    let plist_path = agents_dir.join("com.realfearethereaper.starfield-session-snapshot.plist");
 
     if enabled {
         std::fs::create_dir_all(&agents_dir)
@@ -73,7 +73,7 @@ fn set_autostart_for_exe(exe: &Path, enabled: bool) -> Result<String, String> {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key><string>com.kalgsto.starfield-session-snapshot</string>
+    <key>Label</key><string>com.realfearethereaper.starfield-session-snapshot</string>
     <key>ProgramArguments</key>
     <array>
         <string>{}</string>

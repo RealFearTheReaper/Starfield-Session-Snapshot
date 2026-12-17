@@ -10,11 +10,11 @@ A lightweight, cross-platform desktop tray app that saves compact troubleshootin
 ## Features
 
 - **Cross-platform native binary:** Single Rust executable with zero runtime dependencies for Windows, Linux/SteamOS (Steam Deck / Proton), and macOS (CrossOver / Whisky).
-- **Works with any mod setup:** Supports **Mod Organizer 2** (reconstructs your virtual `Data` layer from `ModOrganizer.ini`, `modlist.txt`, profile INIs/plugins, and `overwrite/` even after USVFS unmounts), **Vortex**, **Creations**, **Xbox Game Pass**, and **manual installs**.
+- **Works with any mod setup:** Supports **Mod Organizer 2** (reconstructs your virtual `Data` layer from `ModOrganizer.ini`, `modlist.txt`, profile INIs/plugins, and `overwrite/` even after USVFS unmounts), **Vortex** (multi-manifest `vortex.deployment*.json` discovery, file-to-mod provenance, and read-only NTFS junction deduplication), **Creations**, **Xbox Game Pass**, and **manual installs**.
 - **Quiet system tray & GUI:** Runs silently in the background with one-click **Bundle Latest Session (.zip)**, **Collect Snapshot Now**, and a 4-tab settings and session manager.
 - **Deduplicated runtime telemetry:**
   - Freshness-guarded Papyrus digest (`[Papyrus] bEnableLogging=1` check, stack-frame script attribution, VM freeze/thaw counts, stack-dump tallies).
-  - Hash-fingerprinted environment snapshots (`env_snapshots/`) and UTC-normalized `env_diff.json` tracking plugin, SFSE DLL version, config, and loose file changes.
+  - Hash-fingerprinted environment snapshots (`env_snapshots/`) and UTC-normalized `env_diff.json` tracking plugins, `.ba2` archives, game-root loader/upscaler DLLs, Address Library bins, layered custom INI/TOML settings, SFSE DLLs, and tracked loose files.
   - `StarfieldEngineFixes.ini` crash log discovery with automatic filtering of benign `CrashHandler installed`-only `_crash.log` files.
 - **Tool-agnostic media helper:** Links screenshots and clips captured during your session from Steam, Xbox Game Bar, NVIDIA ShadowPlay, AMD ReLive, OBS, ShareX, or any custom folder. Optional FFmpeg slicing runs only if FFmpeg is already installed.
 - **Built-in storage cleanup:** Handles automatic archiving (`archive/*.zip`), age/count/disk-cap pruning, session pinning, and orphan environment-snapshot cleanup.

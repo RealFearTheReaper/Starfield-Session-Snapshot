@@ -1,3 +1,4 @@
+use std::sync::Mutex;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -31,10 +32,37 @@ impl TrayMenuIds {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct TrayStatusCache {
+    last_status_text: String,
+    last_paused: Option<bool>,
+}
+
+impl TrayStatusCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `(status_changed, paused_changed)` and updates cached state.
+    pub fn diff_and_update(&mut self, status_text: &str, is_paused: bool) -> (bool, bool) {
+        let status_changed = self.last_status_text != status_text;
+        if status_changed {
+            self.last_status_text.clear();
+            self.last_status_text.push_str(status_text);
+        }
+        let paused_changed = self.last_paused != Some(is_paused);
+        if paused_changed {
+            self.last_paused = Some(is_paused);
+        }
+        (status_changed, paused_changed)
+    }
+}
+
 pub struct TrayController {
     _tray: TrayIcon,
     status_item: MenuItem,
     pause_item: MenuItem,
+    status_cache: Mutex<TrayStatusCache>,
     pub ids: TrayMenuIds,
 }
 
@@ -163,14 +191,24 @@ impl TrayController {
             _tray: tray,
             status_item,
             pause_item,
+            status_cache: Mutex::new(TrayStatusCache::new()),
             ids,
         })
     }
 
     pub fn update_status(&self, status_text: &str, is_paused: bool) {
-        self.status_item.set_text(format!("Status: {}", status_text));
-        self.pause_item
-            .set_text(if is_paused { "Resume Watcher" } else { "Pause Watcher" });
+        let (status_changed, paused_changed) = self
+            .status_cache
+            .lock()
+            .unwrap()
+            .diff_and_update(status_text, is_paused);
+        if status_changed {
+            self.status_item.set_text(format!("Status: {}", status_text));
+        }
+        if paused_changed {
+            self.pause_item
+                .set_text(if is_paused { "Resume Watcher" } else { "Pause Watcher" });
+        }
     }
 
     pub fn menu_receiver() -> &'static tray_icon::menu::MenuEventReceiver {
@@ -179,5 +217,37 @@ impl TrayController {
 
     pub fn icon_receiver() -> &'static tray_icon::TrayIconEventReceiver {
         TrayIconEvent::receiver()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TrayStatusCache;
+
+    #[test]
+    fn test_tray_status_cache_deduplicates_unchanged_updates() {
+        let mut cache = TrayStatusCache::new();
+
+        // First call updates both status and pause state
+        assert_eq!(
+            cache.diff_and_update("Idle (Watching for Starfield)", false),
+            (true, true)
+        );
+        // Repeated identical state triggers zero updates
+        assert_eq!(
+            cache.diff_and_update("Idle (Watching for Starfield)", false),
+            (false, false)
+        );
+        // Status-only change updates only status
+        assert_eq!(cache.diff_and_update("Collecting Snapshot...", false), (true, false));
+        assert_eq!(cache.diff_and_update("Collecting Snapshot...", false), (false, false));
+        // Pause-only change updates only pause item
+        assert_eq!(cache.diff_and_update("Collecting Snapshot...", true), (false, true));
+        assert_eq!(cache.diff_and_update("Collecting Snapshot...", true), (false, false));
+        // Simultaneous change updates both
+        assert_eq!(
+            cache.diff_and_update("Idle (Watching for Starfield)", false),
+            (true, true)
+        );
     }
 }

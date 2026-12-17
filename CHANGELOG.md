@@ -2,6 +2,21 @@
 
 All notable changes to Starfield Session Snapshot are documented in this file.
 
+## [v0.2.2] - 2026-12-16
+
+### Added
+- **Multi-Manifest Vortex Discovery (`sf-snapshot-core`):** Discovers and merges all `vortex.deployment*.json` manifests across game root and `Data/` with merged mod/file counts, `deploymentMethod`, and per-file `vortex_mod` provenance.
+- **Expanded Environment & Diff Parity (`sf-snapshot-core`):** Captures `Data/*.ba2` archives, game-root loader/proxy/upscaler DLLs with PE `FileVersion`, Address Library `versionlib-*.bin` files, redacted `Starfield.ini` and `Data/SFSE/sfse.ini`, layered `StarfieldEngineFixesCustom.ini` and generic SFSE `*Custom*`/`*User*` overrides, recursive `Data/SFSE/Plugins/` scanning with compact redacted INI/TOML settings, and expanded tracked loose asset folders (`Geometries`, `Materials`, `Vis`, `Seq`, `LODSettings`).
+
+### Changed
+- **Upgraded `eframe` `0.38.1` & Zero-Wakeup Tray Idle (`sf-snapshot`):** Upgraded `eframe` from `0.31` to `0.38.1` onto `App::logic` + `App::ui`, skipping UI rendering and repaints when hidden in the tray, relaxing visible idle polling to `2000 ms`, adding event-driven watcher wakeups, deduplicating tray menu updates, and switching Windows process polling to `ProcessRefreshKind::nothing()`.
+- **Canonical Repository Metadata:** Updated repository links and macOS LaunchAgent identifier to `RealFearTheReaper/Starfield-Session-Snapshot`.
+
+### Fixed
+- **Vortex `My Games\Data` Junction Deduplication (`sf-snapshot-core`):** Canonicalizes `Documents/My Games/Starfield/Data` read-only against `<GameRoot>/Data` to skip duplicate NTFS junction/symlink walks and preserve 1x loose-asset counts and `GameData` source attribution.
+- **Windows Tray CPU Spin & Black-Window Restore (`sf-snapshot`):** Fixed close-to-tray `ControlFlow::Poll` CPU spin and the `--minimized` / tray-restore solid-black client area bug via Frame-1 hide suppression, OS activation/restore reconciliation, post-show repaint bursts, and `BG_CANVAS` clear color.
+- **Linux/Proton Process Detection (`sf-snapshot`):** Enabled cached `cmdline` refresh (`UpdateKind::OnlyIfNotSet`) on non-Windows targets for reliable `wine64-preloader` detection of `Starfield.exe`.
+
 ## [v0.2.1] - 2026-12-12
 
 ### Added

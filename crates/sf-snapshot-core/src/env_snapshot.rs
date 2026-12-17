@@ -1,7 +1,11 @@
 use crate::config::{ModManagerKind, PrivacyConfig};
-use crate::ini::{merge_ini_case_insensitive, parse_filtered_ini, parse_ini_or_toml_kv};
-use crate::mod_organizer::ResolvedModLayout;
+use crate::ini::{
+    merge_ini_case_insensitive, parse_compact_ini_or_toml_settings, parse_filtered_ini,
+    parse_ini_or_toml_kv,
+};
+use crate::mod_organizer::{find_exact_file_ci, ResolvedModLayout, VortexManifestSummary};
 use crate::pe_version::read_pe_version;
+use crate::redact::redact_text;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,6 +16,14 @@ use walkdir::WalkDir;
 
 const SFSE_CUSTOM_OVERRIDE_MAX_BYTES: u64 = 64 * 1024;
 const SFSE_CUSTOM_OVERRIDE_MAX_FILES: usize = 32;
+const SFSE_PLUGIN_SCAN_MAX_DEPTH: usize = 4;
+const SFSE_PLUGIN_SETTINGS_MAX_BYTES: u64 = 64 * 1024;
+const SFSE_PLUGIN_SETTINGS_MAX_ENTRIES: usize = 64;
+const SFSE_PLUGIN_SETTINGS_MAX_VALUE_CHARS: usize = 160;
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -19,6 +31,10 @@ pub struct FileEntry {
     pub source: String,
     pub bytes: u64,
     pub mtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_mod: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +45,8 @@ pub struct SfseDllEntry {
     pub product_version: String,
     pub bytes: u64,
     pub mtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_mod: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +55,39 @@ pub struct LooseFileEntry {
     pub path: String,
     pub bytes: u64,
     pub mtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_mod: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ba2ArchiveEntry {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub mtime_utc: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_mod: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameRootBinaryEntry {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub mtime_utc: String,
+    pub file_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_mod: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddressLibraryEntry {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub mtime_utc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_mod: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,16 +102,45 @@ pub struct EnvironmentSnapshot {
     pub mod_manager: ModManagerKind,
     pub active_profile: Option<String>,
     pub starfield_exe_version: String,
+    #[serde(default)]
     pub managed_mod_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vortex_manifests: Vec<VortexManifestSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vortex_deployment_methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub vortex_total_deployed_files: usize,
+    #[serde(default)]
+    pub my_games_data_is_junction_to_game_data: bool,
+    #[serde(default)]
     pub plugins_txt_entries: Vec<String>,
+    #[serde(default)]
     pub starfield_ccc_entries: Vec<String>,
+    #[serde(default)]
     pub data_plugin_files: Vec<FileEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ba2_archives: Vec<Ba2ArchiveEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub game_root_dlls: Vec<GameRootBinaryEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub address_library_files: Vec<AddressLibraryEntry>,
+    #[serde(default)]
     pub sfse_dll_plugins: Vec<SfseDllEntry>,
+    #[serde(default)]
     pub sfse_plugin_configs: Vec<FileEntry>,
+    #[serde(default)]
     pub loose_tracked_files: Vec<LooseFileEntry>,
+    #[serde(default)]
     pub loose_summary_only_counts: BTreeMap<String, DirSummaryCount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ini_starfield_base: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ini_sfse: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    #[serde(default)]
     pub ini_custom_relevant: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    #[serde(default)]
     pub ini_prefs_relevant: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    #[serde(default)]
     pub ini_engine_fixes: Option<BTreeMap<String, BTreeMap<String, String>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ini_engine_fixes_sources: Vec<String>,
@@ -82,13 +162,30 @@ pub struct BuiltEnvironment {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvironmentDiff {
+    #[serde(default)]
     pub plugins_txt_added: Vec<String>,
+    #[serde(default)]
     pub plugins_txt_removed: Vec<String>,
+    #[serde(default)]
     pub managed_mods_changed: Vec<String>,
+    #[serde(default)]
     pub sfse_dlls_changed: Vec<String>,
+    #[serde(default)]
     pub sfse_configs_changed: Vec<String>,
+    #[serde(default)]
     pub data_plugins_changed: Vec<String>,
+    #[serde(default)]
     pub loose_files_changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ba2_archives_changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub game_root_dlls_changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub address_library_changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sfse_config_settings_changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vortex_manifests_changed: Vec<String>,
 }
 
 fn fmt_mtime_utc(meta: &fs::Metadata) -> String {
@@ -164,6 +261,50 @@ fn canonical_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn canonical_key(path: &Path) -> String {
+    let canon = canonical_or_self(path);
+    let s = canon.to_string_lossy();
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s.into_owned()
+    }
+}
+
+fn redact_opt_str(val: Option<&String>, privacy: &PrivacyConfig) -> Option<String> {
+    val.map(|s| redact_text(s, privacy).text)
+}
+
+fn lookup_data_vortex_mod(
+    layout: &ResolvedModLayout,
+    layer_tag: &str,
+    rel_lower: &str,
+    privacy: &PrivacyConfig,
+) -> Option<String> {
+    if layout.mod_manager == ModManagerKind::Vortex && layer_tag == "GameData" {
+        redact_opt_str(layout.vortex_data_file_mods.get(rel_lower), privacy)
+    } else {
+        None
+    }
+}
+
+fn is_tracked_game_root_binary(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "sfse_loader.exe"
+            | "winhttp.dll"
+            | "bink2w64.dll"
+            | "dinput8.dll"
+            | "dxgi.dll"
+            | "libxess.dll"
+    ) || ((lower.starts_with("sfse_1_")
+        || lower.starts_with("nvngx_dlss")
+        || lower.starts_with("sl.")
+        || lower.starts_with("ckpe"))
+        && lower.ends_with(".dll"))
+}
+
 fn read_noncomment_lines(path: &Path) -> Vec<String> {
     fs::read_to_string(path)
         .map(|raw| {
@@ -203,23 +344,46 @@ pub fn build_environment_snapshot(
 
     // Virtual-merged maps keyed by lowercase filename/relative path so higher-priority layers (MO2 mods/Overwrite) win
     let mut data_plugins_map: BTreeMap<String, FileEntry> = BTreeMap::new();
+    let mut ba2_archives_map: BTreeMap<String, Ba2ArchiveEntry> = BTreeMap::new();
+    let mut address_library_map: BTreeMap<String, AddressLibraryEntry> = BTreeMap::new();
     let mut sfse_dlls_map: BTreeMap<String, SfseDllEntry> = BTreeMap::new();
     let mut sfse_configs_map: BTreeMap<String, FileEntry> = BTreeMap::new();
+    let mut sfse_config_paths: BTreeMap<String, (String, String, PathBuf)> = BTreeMap::new();
     let mut loose_files_map: BTreeMap<String, LooseFileEntry> = BTreeMap::new();
     let mut loose_summary: BTreeMap<String, DirSummaryCount> = BTreeMap::new();
     let mut engine_fixes_ini_path: Option<PathBuf> = None;
     let mut engine_fixes_custom_ini_path: Option<PathBuf> = None;
+    let mut sfse_ini_path: Option<PathBuf> = None;
     let mut sfse_custom_override_paths: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
+    let mut my_games_data_is_junction_to_game_data = layout.my_games_data_is_junction_to_game_data;
+    let mut seen_layer_canons: BTreeSet<String> = BTreeSet::new();
 
-    let tracked_dirs = ["Scripts", "Interface", "Meshes", "Animations", "Strings"];
+    let tracked_dirs = [
+        "Scripts",
+        "Interface",
+        "Meshes",
+        "Animations",
+        "Strings",
+        "Geometries",
+        "Materials",
+        "Vis",
+        "Seq",
+        "LODSettings",
+    ];
     let summary_dirs = ["Textures", "Sound", "Music", "Video"];
 
     for layer in &layout.data_layers {
         if !layer.path.exists() {
             continue;
         }
+        if !seen_layer_canons.insert(canonical_key(&layer.path)) {
+            if layer.tag == "MyGamesData" {
+                my_games_data_is_junction_to_game_data = true;
+            }
+            continue;
+        }
 
-        // Top-level .esm/.esp/.esl plugins
+        // Top-level .esm/.esp/.esl plugins and .ba2 archives
         if let Ok(entries) = fs::read_dir(&layer.path) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -232,14 +396,39 @@ pub fn build_environment_snapshot(
                     .map(|e| e.to_ascii_lowercase())
                     .unwrap_or_default();
                 if matches!(ext.as_str(), "esm" | "esp" | "esl") {
-                    if let (Some(name), Ok(meta)) = (p.file_name().and_then(|n| n.to_str()), entry.metadata()) {
+                    if let (Some(name), Ok(meta)) =
+                        (p.file_name().and_then(|n| n.to_str()), entry.metadata())
+                    {
+                        let key = name.to_ascii_lowercase();
+                        let vortex_mod =
+                            lookup_data_vortex_mod(layout, &layer.tag, &key, privacy);
                         data_plugins_map.insert(
-                            name.to_ascii_lowercase(),
+                            key,
                             FileEntry {
                                 name: name.to_string(),
                                 source: layer.tag.clone(),
                                 bytes: meta.len(),
                                 mtime: fmt_mtime_utc(&meta),
+                                vortex_mod,
+                                settings: None,
+                            },
+                        );
+                    }
+                } else if ext == "ba2" {
+                    if let (Some(name), Ok(meta)) =
+                        (p.file_name().and_then(|n| n.to_str()), entry.metadata())
+                    {
+                        let key = name.to_ascii_lowercase();
+                        let vortex_mod =
+                            lookup_data_vortex_mod(layout, &layer.tag, &key, privacy);
+                        ba2_archives_map.insert(
+                            key,
+                            Ba2ArchiveEntry {
+                                filename: name.to_string(),
+                                size_bytes: meta.len(),
+                                mtime_utc: fmt_mtime_utc(&meta),
+                                source: layer.tag.clone(),
+                                vortex_mod,
                             },
                         );
                     }
@@ -247,60 +436,109 @@ pub fn build_environment_snapshot(
             }
         }
 
-        // SFSE/Plugins DLLs + configs + StarfieldEngineFixes.ini
-        let sfse_plugins = layer.path.join("SFSE").join("Plugins");
-        if sfse_plugins.exists() {
-            if let Ok(entries) = fs::read_dir(&sfse_plugins) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if !p.is_file() {
-                        continue;
-                    }
-                    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    let Ok(meta) = entry.metadata() else {
-                        continue;
-                    };
-                    let ext = p
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.to_ascii_lowercase())
-                        .unwrap_or_default();
+        // SFSE/sfse.ini
+        let sfse_dir = layer.path.join("SFSE");
+        if sfse_dir.is_dir() {
+            if let Some(p) = find_exact_file_ci(&sfse_dir, "sfse.ini") {
+                sfse_ini_path = Some(p);
+            }
+        }
 
-                    if ext == "dll" {
-                        let vi = read_pe_version(&p).unwrap_or_default();
-                        sfse_dlls_map.insert(
-                            name.to_ascii_lowercase(),
-                            SfseDllEntry {
-                                name: name.to_string(),
-                                source: layer.tag.clone(),
-                                file_version: vi.file_version,
-                                product_version: vi.product_version,
-                                bytes: meta.len(),
-                                mtime: fmt_mtime_utc(&meta),
-                            },
-                        );
-                    } else if matches!(ext.as_str(), "ini" | "toml" | "json") {
-                        sfse_configs_map.insert(
-                            name.to_ascii_lowercase(),
-                            FileEntry {
-                                name: name.to_string(),
-                                source: layer.tag.clone(),
-                                bytes: meta.len(),
-                                mtime: fmt_mtime_utc(&meta),
-                            },
-                        );
-                        if name.eq_ignore_ascii_case("StarfieldEngineFixes.ini") {
-                            engine_fixes_ini_path = Some(p.clone());
-                        } else if name.eq_ignore_ascii_case("StarfieldEngineFixesCustom.ini") {
-                            engine_fixes_custom_ini_path = Some(p.clone());
-                        } else if is_generic_sfse_custom_override_filename(name) {
-                            sfse_custom_override_paths.insert(
-                                name.to_ascii_lowercase(),
-                                (name.to_string(), p.clone()),
-                            );
-                        }
+        // Recursive SFSE/Plugins DLLs, Address Library bins, configs, and StarfieldEngineFixes.ini
+        let sfse_plugins = sfse_dir.join("Plugins");
+        if sfse_plugins.exists() {
+            for entry in WalkDir::new(&sfse_plugins)
+                .max_depth(SFSE_PLUGIN_SCAN_MAX_DEPTH)
+                .sort_by_file_name()
+                .into_iter()
+                .flatten()
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let p = entry.path();
+                let Ok(rel_sub) = p.strip_prefix(&sfse_plugins) else {
+                    continue;
+                };
+                let Some(file_name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+
+                let rel_str = rel_sub.to_string_lossy().replace('\\', "/");
+                let rel_lower = rel_str.to_ascii_lowercase();
+                let file_name_lower = file_name.to_ascii_lowercase();
+                let vortex_key = format!("sfse/plugins/{}", rel_lower);
+                let vortex_mod =
+                    lookup_data_vortex_mod(layout, &layer.tag, &vortex_key, privacy);
+
+                if entry.depth() == 1
+                    && file_name_lower.starts_with("versionlib-")
+                    && file_name_lower.ends_with(".bin")
+                {
+                    address_library_map.insert(
+                        file_name_lower,
+                        AddressLibraryEntry {
+                            filename: file_name.to_string(),
+                            size_bytes: meta.len(),
+                            mtime_utc: fmt_mtime_utc(&meta),
+                            source: Some(layer.tag.clone()),
+                            vortex_mod,
+                        },
+                    );
+                    continue;
+                }
+
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+
+                if ext == "dll" {
+                    let vi = read_pe_version(p).unwrap_or_default();
+                    sfse_dlls_map.insert(
+                        rel_lower,
+                        SfseDllEntry {
+                            name: rel_str,
+                            source: layer.tag.clone(),
+                            file_version: vi.file_version,
+                            product_version: vi.product_version,
+                            bytes: meta.len(),
+                            mtime: fmt_mtime_utc(&meta),
+                            vortex_mod,
+                        },
+                    );
+                } else if matches!(ext.as_str(), "ini" | "toml" | "json") {
+                    sfse_configs_map.insert(
+                        rel_lower.clone(),
+                        FileEntry {
+                            name: rel_str.clone(),
+                            source: layer.tag.clone(),
+                            bytes: meta.len(),
+                            mtime: fmt_mtime_utc(&meta),
+                            vortex_mod,
+                            settings: None,
+                        },
+                    );
+                    sfse_config_paths.insert(
+                        rel_lower.clone(),
+                        (ext, file_name.to_string(), p.to_path_buf()),
+                    );
+
+                    if entry.depth() == 1
+                        && file_name.eq_ignore_ascii_case("StarfieldEngineFixes.ini")
+                    {
+                        engine_fixes_ini_path = Some(p.to_path_buf());
+                    } else if entry.depth() == 1
+                        && file_name.eq_ignore_ascii_case("StarfieldEngineFixesCustom.ini")
+                    {
+                        engine_fixes_custom_ini_path = Some(p.to_path_buf());
+                    } else if is_generic_sfse_custom_override_filename(file_name) {
+                        sfse_custom_override_paths
+                            .insert(rel_lower, (rel_str, p.to_path_buf()));
                     }
                 }
             }
@@ -316,15 +554,21 @@ pub fn build_environment_snapshot(
                 if !entry.file_type().is_file() {
                     continue;
                 }
-                if let (Ok(rel), Ok(meta)) = (entry.path().strip_prefix(&layer.path), entry.metadata()) {
+                if let (Ok(rel), Ok(meta)) =
+                    (entry.path().strip_prefix(&layer.path), entry.metadata())
+                {
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let rel_lower = rel_str.to_ascii_lowercase();
+                    let vortex_mod =
+                        lookup_data_vortex_mod(layout, &layer.tag, &rel_lower, privacy);
                     loose_files_map.insert(
-                        rel_str.to_ascii_lowercase(),
+                        rel_lower,
                         LooseFileEntry {
                             source: layer.tag.clone(),
                             path: rel_str,
                             bytes: meta.len(),
                             mtime: fmt_mtime_utc(&meta),
+                            vortex_mod,
                         },
                     );
                 }
@@ -359,6 +603,78 @@ pub fn build_environment_snapshot(
             }
         }
     }
+
+    // Parse compact key-setting summaries for winning SFSE plugin .ini/.toml configs (non-EngineFixes, <= 64 KB)
+    let mut sfse_plugin_settings_redacted = false;
+    for (rel_lower, (ext, file_name, path)) in sfse_config_paths {
+        if !matches!(ext.as_str(), "ini" | "toml")
+            || rel_lower == "starfieldenginefixes.ini"
+            || rel_lower == "starfieldenginefixescustom.ini"
+            || is_backup_or_archive_filename(&file_name)
+        {
+            continue;
+        }
+        if let Some((settings, was_redacted)) = parse_compact_ini_or_toml_settings(
+            &path,
+            SFSE_PLUGIN_SETTINGS_MAX_BYTES,
+            SFSE_PLUGIN_SETTINGS_MAX_ENTRIES,
+            SFSE_PLUGIN_SETTINGS_MAX_VALUE_CHARS,
+            privacy,
+        ) {
+            sfse_plugin_settings_redacted |= was_redacted;
+            if let Some(cfg_entry) = sfse_configs_map.get_mut(&rel_lower) {
+                cfg_entry.settings = Some(settings);
+            }
+        }
+    }
+
+    // Scan <GameRoot> for loader/proxy/upscaler/CKPE binaries
+    let mut game_root_dlls_map: BTreeMap<String, GameRootBinaryEntry> = BTreeMap::new();
+    if let Some(gr) = game_root {
+        if let Ok(entries) = fs::read_dir(gr) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !is_tracked_game_root_binary(fname) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let lower = fname.to_ascii_lowercase();
+                let file_version = read_pe_version(&p)
+                    .map(|v| v.file_version)
+                    .unwrap_or_default();
+                let vortex_mod = if layout.mod_manager == ModManagerKind::Vortex {
+                    redact_opt_str(layout.vortex_game_root_file_mods.get(&lower), privacy)
+                } else {
+                    None
+                };
+                game_root_dlls_map.insert(
+                    lower,
+                    GameRootBinaryEntry {
+                        filename: fname.to_string(),
+                        size_bytes: meta.len(),
+                        mtime_utc: fmt_mtime_utc(&meta),
+                        file_version,
+                        vortex_mod,
+                    },
+                );
+            }
+        }
+    }
+
+    let starfield_base_ini = game_root
+        .and_then(|g| find_exact_file_ci(g, "Starfield.ini"))
+        .and_then(|p| parse_filtered_ini(&p, &[], privacy));
+    let sfse_ini = sfse_ini_path
+        .as_deref()
+        .and_then(|p| parse_filtered_ini(p, &[], privacy));
 
     let custom_ini = layout
         .custom_ini
@@ -423,24 +739,42 @@ pub fn build_environment_snapshot(
         }
     }
 
-    let redacted_ini = custom_ini.as_ref().is_some_and(|i| i.redacted)
+    let redacted_ini = starfield_base_ini.as_ref().is_some_and(|i| i.redacted)
+        || sfse_ini.as_ref().is_some_and(|i| i.redacted)
+        || custom_ini.as_ref().is_some_and(|i| i.redacted)
         || prefs_ini.as_ref().is_some_and(|i| i.redacted)
         || sef_merged.redacted
-        || sfse_custom_redacted;
+        || sfse_custom_redacted
+        || sfse_plugin_settings_redacted;
+
+    let managed_mod_names: Vec<String> = layout
+        .managed_mod_names
+        .iter()
+        .map(|m| redact_text(m, privacy).text)
+        .collect();
 
     let snapshot = EnvironmentSnapshot {
         schema_version: 2,
         mod_manager: layout.mod_manager,
         active_profile: layout.active_profile.clone(),
         starfield_exe_version,
-        managed_mod_names: layout.managed_mod_names.clone(),
+        managed_mod_names,
+        vortex_manifests: layout.vortex_manifests.clone(),
+        vortex_deployment_methods: layout.vortex_deployment_methods.clone(),
+        vortex_total_deployed_files: layout.vortex_total_deployed_files,
+        my_games_data_is_junction_to_game_data,
         plugins_txt_entries,
         starfield_ccc_entries,
         data_plugin_files: data_plugins_map.into_values().collect(),
+        ba2_archives: ba2_archives_map.into_values().collect(),
+        game_root_dlls: game_root_dlls_map.into_values().collect(),
+        address_library_files: address_library_map.into_values().collect(),
         sfse_dll_plugins: sfse_dlls_map.into_values().collect(),
         sfse_plugin_configs: sfse_configs_map.into_values().collect(),
         loose_tracked_files: loose_files_map.into_values().collect(),
         loose_summary_only_counts: loose_summary,
+        ini_starfield_base: starfield_base_ini.map(|i| i.sections),
+        ini_sfse: sfse_ini.map(|i| i.sections),
         ini_custom_relevant: custom_ini.map(|i| i.sections),
         ini_prefs_relevant: prefs_ini.map(|i| i.sections),
         ini_engine_fixes,
@@ -529,11 +863,120 @@ pub fn compare_env_snapshots(
             .map(|f| (f.name.clone(), format!("{}|{}", f.bytes, f.mtime)))
             .collect()
     };
+    let map_sfse_configs = |list: &[FileEntry]| -> BTreeMap<String, String> {
+        list.iter()
+            .map(|f| {
+                let settings_sig = serde_json::to_string(&f.settings).unwrap_or_default();
+                (
+                    f.name.clone(),
+                    format!("{}|{}|{}", f.bytes, f.mtime, settings_sig),
+                )
+            })
+            .collect()
+    };
     let map_loose = |list: &[LooseFileEntry]| -> BTreeMap<String, String> {
         list.iter()
             .map(|f| (f.path.clone(), format!("{}|{}|{}", f.source, f.bytes, f.mtime)))
             .collect()
     };
+    let map_game_root_dlls = |list: &[GameRootBinaryEntry]| -> BTreeMap<String, String> {
+        list.iter()
+            .map(|d| {
+                (
+                    d.filename.clone(),
+                    format!("{}|{}|{}", d.size_bytes, d.mtime_utc, d.file_version),
+                )
+            })
+            .collect()
+    };
+    let map_addr_lib = |list: &[AddressLibraryEntry]| -> BTreeMap<String, String> {
+        list.iter()
+            .map(|a| (a.filename.clone(), format!("{}|{}", a.size_bytes, a.mtime_utc)))
+            .collect()
+    };
+    let map_vortex_manifests = |list: &[VortexManifestSummary]| -> BTreeMap<String, String> {
+        list.iter()
+            .map(|m| {
+                (
+                    format!("{}/{}", m.scope, m.filename),
+                    format!("{}|{}|{}", m.deployment_method, m.file_count, m.mod_count),
+                )
+            })
+            .collect()
+    };
+
+    let prev_ba2: BTreeMap<&str, &Ba2ArchiveEntry> = prev
+        .ba2_archives
+        .iter()
+        .map(|b| (b.filename.as_str(), b))
+        .collect();
+    let curr_ba2: BTreeMap<&str, &Ba2ArchiveEntry> = curr
+        .ba2_archives
+        .iter()
+        .map(|b| (b.filename.as_str(), b))
+        .collect();
+    let mut ba2_archives_changed = Vec::new();
+    for (name, curr_entry) in &curr_ba2 {
+        match prev_ba2.get(name) {
+            None => ba2_archives_changed.push(format!("ADDED: {}", name)),
+            Some(prev_entry) if prev_entry.size_bytes != curr_entry.size_bytes => {
+                ba2_archives_changed.push(format!(
+                    "MODIFIED: {} (resized {} -> {} bytes)",
+                    name, prev_entry.size_bytes, curr_entry.size_bytes
+                ));
+            }
+            Some(prev_entry) if prev_entry.mtime_utc != curr_entry.mtime_utc => {
+                ba2_archives_changed.push(format!("MODIFIED: {}", name));
+            }
+            _ => {}
+        }
+    }
+    for name in prev_ba2.keys() {
+        if !curr_ba2.contains_key(name) {
+            ba2_archives_changed.push(format!("REMOVED: {}", name));
+        }
+    }
+    ba2_archives_changed.sort();
+
+    let prev_cfg_map: BTreeMap<&str, &FileEntry> = prev
+        .sfse_plugin_configs
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+    let curr_cfg_map: BTreeMap<&str, &FileEntry> = curr
+        .sfse_plugin_configs
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+    let mut sfse_config_settings_changed = Vec::new();
+    for (name, curr_cfg) in &curr_cfg_map {
+        let Some(prev_cfg) = prev_cfg_map.get(name) else {
+            continue;
+        };
+        let empty = BTreeMap::new();
+        let old_s = prev_cfg.settings.as_ref().unwrap_or(&empty);
+        let new_s = curr_cfg.settings.as_ref().unwrap_or(&empty);
+        for (k, new_v) in new_s {
+            match old_s.get(k) {
+                None => {
+                    sfse_config_settings_changed.push(format!("ADDED: {} [{}] = {}", name, k, new_v));
+                }
+                Some(old_v) if old_v != new_v => {
+                    sfse_config_settings_changed.push(format!(
+                        "MODIFIED: {} [{}]: {} -> {}",
+                        name, k, old_v, new_v
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for (k, old_v) in old_s {
+            if !new_s.contains_key(k) {
+                sfse_config_settings_changed.push(format!("REMOVED: {} [{}] = {}", name, k, old_v));
+            }
+        }
+    }
+    sfse_config_settings_changed.sort();
 
     EnvironmentDiff {
         plugins_txt_added,
@@ -541,8 +984,8 @@ pub fn compare_env_snapshots(
         managed_mods_changed,
         sfse_dlls_changed: compare_sig_maps(&map_dlls(&prev.sfse_dll_plugins), &map_dlls(&curr.sfse_dll_plugins)),
         sfse_configs_changed: compare_sig_maps(
-            &map_files(&prev.sfse_plugin_configs),
-            &map_files(&curr.sfse_plugin_configs),
+            &map_sfse_configs(&prev.sfse_plugin_configs),
+            &map_sfse_configs(&curr.sfse_plugin_configs),
         ),
         data_plugins_changed: compare_sig_maps(
             &map_files(&prev.data_plugin_files),
@@ -551,6 +994,20 @@ pub fn compare_env_snapshots(
         loose_files_changed: compare_sig_maps(
             &map_loose(&prev.loose_tracked_files),
             &map_loose(&curr.loose_tracked_files),
+        ),
+        ba2_archives_changed,
+        game_root_dlls_changed: compare_sig_maps(
+            &map_game_root_dlls(&prev.game_root_dlls),
+            &map_game_root_dlls(&curr.game_root_dlls),
+        ),
+        address_library_changed: compare_sig_maps(
+            &map_addr_lib(&prev.address_library_files),
+            &map_addr_lib(&curr.address_library_files),
+        ),
+        sfse_config_settings_changed,
+        vortex_manifests_changed: compare_sig_maps(
+            &map_vortex_manifests(&prev.vortex_manifests),
+            &map_vortex_manifests(&curr.vortex_manifests),
         ),
     }
 }
