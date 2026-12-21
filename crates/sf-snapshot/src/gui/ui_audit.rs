@@ -501,6 +501,7 @@ fn build_fixture_app(tab: Tab, sessions: Vec<SessionRecord>, cfg: AppConfig) -> 
     SnapshotApp {
         shared: Arc::new(Mutex::new(shared_state)),
         paused: Arc::new(AtomicBool::new(false)),
+        shutdown: Arc::new(AtomicBool::new(false)),
         tray: None,
         window_visible: true,
         pending_initial_hide: false,
@@ -517,9 +518,11 @@ fn build_fixture_app(tab: Tab, sessions: Vec<SessionRecord>, cfg: AppConfig) -> 
         zip_scrub_usernames: cfg.export.zip_scrub_usernames_default,
         new_watched_proc: String::new(),
         new_redact_term: String::new(),
-        status_toast: String::new(),
+        status_toast: None,
+        update_cooldown_notice: false,
         bundle_picker: None,
         delete_confirm: None,
+        show_update_modal: false,
     }
 }
 

@@ -10,6 +10,7 @@ pub mod papyrus;
 pub mod pe_version;
 pub mod redact;
 pub mod retention;
+pub mod updater;
 
 #[cfg(test)]
 mod tests {

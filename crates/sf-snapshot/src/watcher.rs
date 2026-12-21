@@ -46,39 +46,172 @@ pub enum CollectPopupState {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateUiStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        latest_version: Option<String>,
+        checked_utc: Option<DateTime<Utc>>,
+        from_cache: bool,
+    },
+    Available {
+        release: sf_snapshot_core::updater::ReleaseInfo,
+        checked_utc: Option<DateTime<Utc>>,
+        from_cache: bool,
+    },
+    Error {
+        message: String,
+        checked_utc: Option<DateTime<Utc>>,
+    },
+}
+
+impl UpdateUiStatus {
+    pub fn checked_utc(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::UpToDate { checked_utc, .. }
+            | Self::Available { checked_utc, .. }
+            | Self::Error { checked_utc, .. } => *checked_utc,
+            Self::Idle | Self::Checking => None,
+        }
+    }
+}
+
 pub struct SharedWatcherState {
     pub status: WatcherStatus,
     pub last_message: String,
+    pub last_message_seq: u64,
     pub logs: VecDeque<String>,
     pub config: AppConfig,
     pub config_path: PathBuf,
     pub sessions_dirty: bool,
     pub collect_popup: CollectPopupState,
     pub pending_bundle_latest: bool,
+    pub update_status: UpdateUiStatus,
+    pub pending_open_update_panel: bool,
+    pub pending_manual_update_check: bool,
+    pub last_manual_update_check: Option<std::time::Instant>,
 }
 
 impl SharedWatcherState {
     pub fn new(config: AppConfig, config_path: PathBuf) -> Self {
-        Self {
+        let mut st = Self {
             status: WatcherStatus::Idle,
             last_message: "Ready.".to_string(),
+            last_message_seq: 0,
             logs: VecDeque::with_capacity(100),
             config,
             config_path,
             sessions_dirty: true,
             collect_popup: CollectPopupState::Hidden,
             pending_bundle_latest: false,
-        }
+            update_status: UpdateUiStatus::Idle,
+            pending_open_update_panel: false,
+            pending_manual_update_check: false,
+            last_manual_update_check: None,
+        };
+        st.hydrate_cached_update_status();
+        st
     }
 
     pub fn push_log(&mut self, msg: impl Into<String>) {
         let m = msg.into();
         let line = format!("[{}] {}", Local::now().format("%H:%M:%S"), m);
         self.last_message = m;
+        self.last_message_seq = self.last_message_seq.wrapping_add(1);
         if self.logs.len() >= 100 {
             self.logs.pop_front();
         }
         self.logs.push_back(line);
+    }
+
+    pub fn hydrate_cached_update_status(&mut self) {
+        if matches!(self.update_status, UpdateUiStatus::Checking) {
+            return;
+        }
+        if let Some(outcome) = sf_snapshot_core::updater::cached_update_outcome(
+            env!("CARGO_PKG_VERSION"),
+            &self.config_path,
+        ) {
+            self.apply_update_outcome(outcome, false);
+        }
+    }
+
+    pub fn apply_update_outcome(
+        &mut self,
+        outcome: sf_snapshot_core::updater::UpdateCheckOutcome,
+        log_result: bool,
+    ) {
+        match outcome {
+            sf_snapshot_core::updater::UpdateCheckOutcome::UpToDate {
+                current_version,
+                latest_version,
+                checked_utc,
+                from_cache,
+            } => {
+                self.update_status = UpdateUiStatus::UpToDate {
+                    latest_version: latest_version.clone(),
+                    checked_utc,
+                    from_cache,
+                };
+                if log_result {
+                    let ts_suffix = checked_utc
+                        .map(|ts| {
+                            format!(
+                                " · verified {}",
+                                ts.with_timezone(&Local).format("%H:%M:%S")
+                            )
+                        })
+                        .unwrap_or_default();
+                    let detail = match latest_version.as_deref() {
+                        Some(lv) => {
+                            format!("v{} · GitHub latest v{}{}", current_version, lv, ts_suffix)
+                        }
+                        None => format!("v{}{}", current_version, ts_suffix),
+                    };
+                    self.push_log(format!("Update check: up to date ({}).", detail));
+                }
+            }
+            sf_snapshot_core::updater::UpdateCheckOutcome::UpdateAvailable {
+                release,
+                checked_utc,
+                from_cache,
+                ..
+            } => {
+                let ver = release.version.clone();
+                self.update_status = UpdateUiStatus::Available {
+                    release,
+                    checked_utc,
+                    from_cache,
+                };
+                if log_result || !from_cache {
+                    let ts_suffix = checked_utc
+                        .map(|ts| {
+                            format!(
+                                " (verified {})",
+                                ts.with_timezone(&Local).format("%H:%M:%S")
+                            )
+                        })
+                        .unwrap_or_default();
+                    self.push_log(format!("Update available: v{}{}.", ver, ts_suffix));
+                }
+            }
+            sf_snapshot_core::updater::UpdateCheckOutcome::Failed(msg) => {
+                let now_utc = Utc::now();
+                self.update_status = UpdateUiStatus::Error {
+                    message: msg.clone(),
+                    checked_utc: Some(now_utc),
+                };
+                if log_result {
+                    self.push_log(format!(
+                        "Update check failed ({}): {}",
+                        now_utc.with_timezone(&Local).format("%H:%M:%S"),
+                        msg
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -529,6 +662,59 @@ pub fn spawn_watcher_thread(
             }
         }
     })
+}
+
+pub fn spawn_update_check_thread(
+    shared: Arc<Mutex<SharedWatcherState>>,
+    shutdown: Arc<AtomicBool>,
+    delay_secs: u64,
+    force_network: bool,
+    on_done: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+) {
+    thread::spawn(move || {
+        for _ in 0..delay_secs {
+            if shutdown.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+        if shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let config_path = {
+            let mut st = shared.lock().unwrap();
+            if !force_network && !st.config.updates.check_on_startup {
+                return;
+            }
+            if force_network {
+                st.update_status = UpdateUiStatus::Checking;
+            }
+            st.config_path.clone()
+        };
+
+        let outcome = sf_snapshot_core::updater::check_for_updates(
+            env!("CARGO_PKG_VERSION"),
+            &config_path,
+            force_network,
+        );
+
+        let should_wake_ui = match &outcome {
+            sf_snapshot_core::updater::UpdateCheckOutcome::UpdateAvailable { .. } => true,
+            sf_snapshot_core::updater::UpdateCheckOutcome::UpToDate { from_cache, .. } => {
+                force_network || !*from_cache
+            }
+            sf_snapshot_core::updater::UpdateCheckOutcome::Failed(_) => force_network,
+        };
+        {
+            let mut st = shared.lock().unwrap();
+            st.apply_update_outcome(outcome, force_network);
+        }
+
+        if let Some(cb) = on_done {
+            cb(should_wake_ui);
+        }
+    });
 }
 
 #[cfg(test)]

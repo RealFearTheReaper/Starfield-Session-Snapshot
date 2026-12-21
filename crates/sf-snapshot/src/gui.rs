@@ -1,9 +1,11 @@
 use crate::autostart::set_autostart;
 use crate::tray::{TrayAction, TrayController};
 use crate::watcher::{
-    normalize_process_target, read_session_telemetry, trigger_manual_collection, CollectPopupState,
-    SessionTelemetryMeta, SharedWatcherState, WatcherStatus,
+    normalize_process_target, read_session_telemetry, spawn_update_check_thread,
+    trigger_manual_collection, CollectPopupState, SessionTelemetryMeta, SharedWatcherState,
+    UpdateUiStatus, WatcherStatus,
 };
+use chrono::{DateTime, Local, Utc};
 use eframe::egui;
 use sf_snapshot_core::bundle::{
     create_shareable_zip_selected, list_session_media_files, SessionMediaItem,
@@ -17,7 +19,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Starfield-inspired perceptual dark-slate palette (calm elevation ramp + crisp 1px borders)
 const BG_CANVAS: egui::Color32 = egui::Color32::from_rgb(13, 19, 31);
@@ -574,9 +576,79 @@ enum Tab {
     Retention,
 }
 
+const DEFAULT_TOAST_TTL: Duration = Duration::from_secs(10);
+const IN_FLIGHT_TOAST_TTL: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone)]
+pub(crate) struct StatusToast {
+    pub text: String,
+    pub set_at: Instant,
+    pub ttl: Duration,
+    pub msg_seq_at_set: u64,
+}
+
+pub(crate) fn remaining_manual_cooldown_secs(
+    last_check: Option<Instant>,
+    now: Instant,
+) -> u64 {
+    let Some(prev) = last_check else {
+        return 0;
+    };
+    let window = Duration::from_secs(sf_snapshot_core::updater::MANUAL_CHECK_DEBOUNCE_SECS);
+    let elapsed = now.saturating_duration_since(prev);
+    if elapsed >= window {
+        return 0;
+    }
+    let rem = window - elapsed;
+    rem.as_secs() + u64::from(rem.subsec_nanos() > 0)
+}
+
+fn format_verified_timestamp_short(utc: DateTime<Utc>, now_local: DateTime<Local>) -> String {
+    let local = utc.with_timezone(&Local);
+    if local.date_naive() == now_local.date_naive() {
+        local.format("%H:%M:%S").to_string()
+    } else {
+        local.format("%Y-%m-%d %H:%M").to_string()
+    }
+}
+
+fn format_verified_timestamp_tooltip(
+    utc: Option<DateTime<Utc>>,
+    latest_version: Option<&str>,
+    from_cache: bool,
+) -> String {
+    let cur = env!("CARGO_PKG_VERSION");
+    let latest_str = latest_version
+        .map(|v| format!("v{}", v))
+        .unwrap_or_else(|| "unknown".to_string());
+    let source_str = if from_cache {
+        "Persisted ETag cache (<24h)"
+    } else {
+        "Live GitHub Releases check"
+    };
+    match utc {
+        Some(ts) => {
+            let local = ts.with_timezone(&Local);
+            format!(
+                "Installed: v{}\nGitHub latest release: {}\nLast verified: {} local ({} UTC)\nSource: {}",
+                cur,
+                latest_str,
+                local.format("%Y-%m-%d %H:%M:%S"),
+                ts.format("%Y-%m-%d %H:%M:%S"),
+                source_str
+            )
+        }
+        None => format!(
+            "Installed: v{}\nGitHub latest release: {}\nSource: {}",
+            cur, latest_str, source_str
+        ),
+    }
+}
+
 pub struct SnapshotApp {
     shared: Arc<Mutex<SharedWatcherState>>,
     paused: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     tray: Option<TrayController>,
     window_visible: bool,
     pending_initial_hide: bool,
@@ -593,9 +665,11 @@ pub struct SnapshotApp {
     zip_scrub_usernames: bool,
     new_watched_proc: String,
     new_redact_term: String,
-    status_toast: String,
+    status_toast: Option<StatusToast>,
+    update_cooldown_notice: bool,
     bundle_picker: Option<BundlePickerState>,
     delete_confirm: Option<DeleteConfirmState>,
+    show_update_modal: bool,
 }
 
 impl SnapshotApp {
@@ -686,6 +760,25 @@ impl SnapshotApp {
                                 show_req_menu.store(true, Ordering::Release);
                                 ctx_bg.request_repaint();
                             }
+                            TrayAction::UpdateAction => {
+                                {
+                                    let mut st = shared_bg.lock().unwrap();
+                                    let has_unskipped = match &st.update_status {
+                                        UpdateUiStatus::Available { release: rel, .. } => {
+                                            st.config.updates.skipped_version.as_deref()
+                                                != Some(rel.version.as_str())
+                                        }
+                                        _ => false,
+                                    };
+                                    if has_unskipped {
+                                        st.pending_open_update_panel = true;
+                                    } else {
+                                        st.pending_manual_update_check = true;
+                                    }
+                                }
+                                show_req_menu.store(true, Ordering::Release);
+                                ctx_bg.request_repaint();
+                            }
                         }
                     }
                 }
@@ -718,6 +811,7 @@ impl SnapshotApp {
         let mut app = Self {
             shared,
             paused,
+            shutdown,
             tray,
             window_visible: start_visible,
             pending_initial_hide: !start_visible,
@@ -734,14 +828,36 @@ impl SnapshotApp {
             zip_scrub_usernames,
             new_watched_proc: String::new(),
             new_redact_term: String::new(),
-            status_toast: String::new(),
+            status_toast: None,
+            update_cooldown_notice: false,
             bundle_picker: None,
             delete_confirm: None,
+            show_update_modal: false,
         };
         if start_visible {
             app.refresh_sessions();
         }
         app
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.set_toast_with_ttl(msg, DEFAULT_TOAST_TTL);
+    }
+
+    fn set_toast_with_ttl(&mut self, msg: impl Into<String>, ttl: Duration) {
+        let seq = self.shared.lock().unwrap().last_message_seq;
+        self.update_cooldown_notice = false;
+        self.status_toast = Some(StatusToast {
+            text: msg.into(),
+            set_at: Instant::now(),
+            ttl,
+            msg_seq_at_set: seq,
+        });
+    }
+
+    fn clear_transient_notices(&mut self) {
+        self.status_toast = None;
+        self.update_cooldown_notice = false;
     }
 
     fn output_root(&self) -> PathBuf {
@@ -777,15 +893,15 @@ impl SnapshotApp {
             let _ = trigger_manual_collection(&shared, true);
             ctx_clone.request_repaint();
         });
-        self.status_toast = "Collecting snapshot...".to_string();
+        self.set_toast_with_ttl("Collecting snapshot...", IN_FLIGHT_TOAST_TTL);
     }
 
     fn open_snapshots_folder(&mut self) {
         let out = self.output_root();
         let _ = std::fs::create_dir_all(&out);
         match open::that(&out) {
-            Ok(()) => self.status_toast = format!("Opened {}", out.display()),
-            Err(e) => self.status_toast = format!("Could not open folder: {}", e),
+            Ok(()) => self.set_toast(format!("Opened {}", out.display())),
+            Err(e) => self.set_toast(format!("Could not open folder: {}", e)),
         }
     }
 
@@ -793,11 +909,12 @@ impl SnapshotApp {
         let prev = self.paused.load(Ordering::Relaxed);
         let next = !prev;
         self.paused.store(next, Ordering::Relaxed);
-        self.status_toast = if next {
-            "Watcher paused. Automatic capture on Starfield exit is suspended.".to_string()
+        let msg = if next {
+            "Watcher paused. Automatic capture on Starfield exit is suspended."
         } else {
-            "Watcher resumed. Watching for Starfield.".to_string()
+            "Watcher resumed. Watching for Starfield."
         };
+        self.set_toast(msg);
     }
 
     fn refresh_sessions(&mut self) {
@@ -841,14 +958,22 @@ impl SnapshotApp {
     }
 
     fn save_config(&mut self) {
-        let st = self.shared.lock().unwrap();
-        match st.config.save(&st.config_path) {
-            Ok(()) => {
-                self.status_toast = format!("Saved settings to {}", st.config_path.display());
-                self.discovered = discover_environment(&st.config);
+        let save_res = {
+            let st = self.shared.lock().unwrap();
+            st.config.save(&st.config_path).map(|()| {
+                (
+                    st.config_path.display().to_string(),
+                    discover_environment(&st.config),
+                )
+            })
+        };
+        match save_res {
+            Ok((path_disp, disc)) => {
+                self.discovered = disc;
+                self.set_toast(format!("Saved settings to {}", path_disp));
             }
             Err(e) => {
-                self.status_toast = format!("Failed to save config: {}", e);
+                self.set_toast(format!("Failed to save config: {}", e));
             }
         }
     }
@@ -885,17 +1010,17 @@ impl SnapshotApp {
             picker.scrub_usernames,
         ) {
             Ok(p) => {
-                self.status_toast = format!(
+                self.set_toast(format!(
                     "Bundled {} ({} media file(s) included)",
                     p.display(),
                     selected.len()
-                );
+                ));
                 if let Some(parent) = p.parent() {
                     let _ = open::that(parent);
                 }
             }
             Err(e) => {
-                self.status_toast = format!("ZIP export failed: {}", e);
+                self.set_toast(format!("ZIP export failed: {}", e));
             }
         }
     }
@@ -905,20 +1030,83 @@ impl SnapshotApp {
         if let Some(latest) = self.sessions.iter().find(|s| !s.archived).cloned() {
             self.bundle_session(&latest.session_id);
         } else {
-            self.status_toast = "No active sessions available to bundle yet.".to_string();
+            self.set_toast("No active sessions available to bundle yet.");
+        }
+    }
+
+    fn trigger_manual_update_check(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let on_cooldown = {
+            let mut st = self.shared.lock().unwrap();
+            if matches!(st.update_status, UpdateUiStatus::Checking) {
+                return;
+            }
+            let rem = remaining_manual_cooldown_secs(st.last_manual_update_check, now);
+            if rem > 0 {
+                true
+            } else {
+                st.last_manual_update_check = Some(now);
+                st.update_status = UpdateUiStatus::Checking;
+                false
+            }
+        };
+        if on_cooldown {
+            self.status_toast = None;
+            self.update_cooldown_notice = true;
+            return;
+        }
+        self.set_toast_with_ttl("Checking GitHub Releases for updates…", IN_FLIGHT_TOAST_TTL);
+        let ctx_done = ctx.clone();
+        spawn_update_check_thread(
+            Arc::clone(&self.shared),
+            Arc::clone(&self.shutdown),
+            0,
+            true,
+            Some(Arc::new(move |_| {
+                ctx_done.request_repaint();
+            })),
+        );
+    }
+
+    fn active_unskipped_update(&self) -> Option<sf_snapshot_core::updater::ReleaseInfo> {
+        let st = self.shared.lock().unwrap();
+        match &st.update_status {
+            UpdateUiStatus::Available { release: rel, .. }
+                if st.config.updates.skipped_version.as_deref() != Some(rel.version.as_str()) =>
+            {
+                Some(rel.clone())
+            }
+            _ => None,
         }
     }
 
     fn handle_tray_events(&mut self, _ctx: &egui::Context) {
         if let Some(ref tray) = self.tray {
-            let status_label = self.shared.lock().unwrap().status.label();
-            tray.update_status(&status_label, self.paused.load(Ordering::Relaxed));
+            let (status_label, update_label) = {
+                let st = self.shared.lock().unwrap();
+                let u_label = match &st.update_status {
+                    UpdateUiStatus::Available { release: rel, .. }
+                        if st.config.updates.skipped_version.as_deref()
+                            != Some(rel.version.as_str()) =>
+                    {
+                        format!("Update Available (v{})...", rel.version)
+                    }
+                    _ => "Check for Updates".to_string(),
+                };
+                (st.status.label(), u_label)
+            };
+            tray.update_status(
+                &status_label,
+                self.paused.load(Ordering::Relaxed),
+                &update_label,
+            );
         }
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
         let modal_open = self.delete_confirm.is_some()
             || self.bundle_picker.is_some()
+            || self.show_update_modal
             || !matches!(
                 self.shared.lock().unwrap().collect_popup,
                 CollectPopupState::Hidden
@@ -931,6 +1119,10 @@ impl SnapshotApp {
             }
             if self.bundle_picker.is_some() {
                 self.bundle_picker = None;
+                return;
+            }
+            if self.show_update_modal {
+                self.show_update_modal = false;
                 return;
             }
             let mut st = self.shared.lock().unwrap();
@@ -995,7 +1187,7 @@ impl SnapshotApp {
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sessions_filter_input")));
         } else if refresh {
             self.refresh_sessions();
-            self.status_toast = format!("Refreshed {} session(s).", self.sessions.len());
+            self.set_toast(format!("Refreshed {} session(s).", self.sessions.len()));
         } else if collect {
             self.trigger_collect_from_gui(ctx);
         } else if bundle && self.has_active_sessions() {
@@ -1250,7 +1442,7 @@ impl SnapshotApp {
 
         if do_refresh {
             self.refresh_sessions();
-            self.status_toast = format!("Refreshed {} session(s).", self.sessions.len());
+            self.set_toast(format!("Refreshed {} session(s).", self.sessions.len()));
         }
         if scrub_changed {
             {
@@ -2028,8 +2220,8 @@ impl SnapshotApp {
                 .pick_file()
             {
                 match attach_media_file(&sdir, &file) {
-                    Ok(p) => self.status_toast = format!("Attached media: {}", p.display()),
-                    Err(e) => self.status_toast = format!("Attach failed: {}", e),
+                    Ok(p) => self.set_toast(format!("Attached media: {}", p.display())),
+                    Err(e) => self.set_toast(format!("Attach failed: {}", e)),
                 }
                 self.refresh_sessions();
             }
@@ -2040,8 +2232,20 @@ impl SnapshotApp {
     }
 
     fn ui_setup_tab(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let mut changed = false;
-        let mut cfg = self.shared.lock().unwrap().config.clone();
+        let mut check_updates_now = false;
+        let mut open_update_modal_now = false;
+        let mut startup_toast: Option<String> = None;
+        let now_inst = Instant::now();
+        let (mut cfg, update_status_snap, cooldown_rem) = {
+            let st = self.shared.lock().unwrap();
+            (
+                st.config.clone(),
+                st.update_status.clone(),
+                remaining_manual_cooldown_secs(st.last_manual_update_check, now_inst),
+            )
+        };
         let platform_badge = format!(
             "{} · {}",
             self.discovered.os_name, self.discovered.platform_tag
@@ -2049,7 +2253,6 @@ impl SnapshotApp {
         let wide_mode = ui.available_width() >= WIDE_BREAKPOINT;
         let discovered = &self.discovered;
         let new_watched_proc = &mut self.new_watched_proc;
-        let status_toast = &mut self.status_toast;
 
         let render_log_capture = |ui: &mut egui::Ui, cfg: &mut AppConfig, changed: &mut bool| {
             section_card(
@@ -2071,37 +2274,216 @@ impl SnapshotApp {
             );
         };
 
-        let render_startup =
-            |ui: &mut egui::Ui, cfg: &mut AppConfig, changed: &mut bool, toast: &mut String| {
-                section_card(ui, "STARTUP & NOTIFICATIONS", None, None, |ui| {
+        let render_startup = |ui: &mut egui::Ui,
+                              cfg: &mut AppConfig,
+                              changed: &mut bool,
+                              toast: &mut Option<String>| {
+            section_card(ui, "STARTUP & NOTIFICATIONS", None, None, |ui| {
+                *changed |= ui
+                    .checkbox(
+                        &mut cfg.watcher.show_collect_popup,
+                        "Show progress & completion popup on manual 'Collect Now'",
+                    )
+                    .on_hover_text(
+                        "Display a progress spinner and verified summary modal whenever you trigger a manual snapshot.",
+                    )
+                    .changed();
+
+                if ui
+                    .checkbox(
+                        &mut cfg.watcher.start_on_login,
+                        "Start automatically on OS login (minimized to tray)",
+                    )
+                    .on_hover_text(
+                        "Register Starfield Session Snapshot to launch quietly in your system tray when you sign in.",
+                    )
+                    .changed()
+                {
+                    match set_autostart(cfg.watcher.start_on_login) {
+                        Ok(msg) => *toast = Some(msg),
+                        Err(e) => *toast = Some(e),
+                    }
+                    *changed = true;
+                }
+            });
+        };
+
+        let render_updates = |ui: &mut egui::Ui,
+                              cfg: &mut AppConfig,
+                              changed: &mut bool,
+                              update_status: &UpdateUiStatus,
+                              cooldown_secs: u64,
+                              want_check: &mut bool,
+                              want_open_modal: &mut bool| {
+            section_card(
+                ui,
+                "UPDATES",
+                Some("Checks GitHub Releases once every 24 hours with ETag caching. No telemetry or tracking."),
+                Some(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+                |ui| {
                     *changed |= ui
                         .checkbox(
-                            &mut cfg.watcher.show_collect_popup,
-                            "Show progress & completion popup on manual 'Collect Now'",
+                            &mut cfg.updates.check_on_startup,
+                            "Check for updates automatically on startup (once every 24 hours)",
                         )
                         .on_hover_text(
-                            "Display a progress spinner and verified summary modal whenever you trigger a manual snapshot.",
+                            "Performs a single read-only request to GitHub Releases after launch when at least 24 hours have passed since the last check.",
                         )
                         .changed();
 
-                    if ui
-                        .checkbox(
-                            &mut cfg.watcher.start_on_login,
-                            "Start automatically on OS login (minimized to tray)",
-                        )
-                        .on_hover_text(
-                            "Register Starfield Session Snapshot to launch quietly in your system tray when you sign in.",
-                        )
-                        .changed()
-                    {
-                        match set_autostart(cfg.watcher.start_on_login) {
-                            Ok(msg) => *toast = msg,
-                            Err(e) => *toast = e,
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let is_checking = matches!(update_status, UpdateUiStatus::Checking);
+                        let btn_tip = if cooldown_secs > 0 {
+                            format!(
+                                "Checked recently — manual re-check available in {}s",
+                                cooldown_secs
+                            )
+                        } else {
+                            "Check GitHub Releases immediately for a newer version".to_string()
+                        };
+                        if ui
+                            .add_enabled(!is_checking, egui::Button::new("Check for Updates Now"))
+                            .on_hover_text(btn_tip)
+                            .on_disabled_hover_text("Update check already in progress.")
+                            .clicked()
+                        {
+                            *want_check = true;
                         }
-                        *changed = true;
+
+                        let now_local = Local::now();
+                        match update_status {
+                            UpdateUiStatus::Idle => {
+                                ui.label(
+                                    egui::RichText::new("Not checked yet")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                )
+                                .on_hover_text(
+                                    "Click 'Check for Updates Now' to verify against GitHub Releases.",
+                                );
+                            }
+                            UpdateUiStatus::Checking => {
+                                ui.label(
+                                    egui::RichText::new("Checking GitHub Releases…")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                            UpdateUiStatus::UpToDate {
+                                latest_version,
+                                checked_utc,
+                                from_cache,
+                            } => {
+                                let cur = env!("CARGO_PKG_VERSION");
+                                let base = match latest_version.as_deref() {
+                                    Some(lv) if lv != cur => {
+                                        format!("Up to date (v{} · GitHub latest v{})", cur, lv)
+                                    }
+                                    _ => format!("Up to date (v{})", cur),
+                                };
+                                let label_text = match checked_utc {
+                                    Some(ts) => format!(
+                                        "{} · Verified {}",
+                                        base,
+                                        format_verified_timestamp_short(*ts, now_local)
+                                    ),
+                                    None => base,
+                                };
+                                let tip = format_verified_timestamp_tooltip(
+                                    *checked_utc,
+                                    latest_version.as_deref(),
+                                    *from_cache,
+                                );
+                                ui.label(
+                                    egui::RichText::new(label_text)
+                                        .size(11.5)
+                                        .color(ACCENT_GREEN),
+                                )
+                                .on_hover_text(tip);
+                            }
+                            UpdateUiStatus::Available {
+                                release: rel,
+                                checked_utc,
+                                from_cache,
+                            } => {
+                                let tip = format_verified_timestamp_tooltip(
+                                    *checked_utc,
+                                    Some(rel.version.as_str()),
+                                    *from_cache,
+                                );
+                                if ui
+                                    .button(
+                                        egui::RichText::new(format!(
+                                            "v{} available — View Notes",
+                                            rel.version
+                                        ))
+                                        .size(11.5)
+                                        .color(ACCENT_CYAN),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Open release notes and download link\n\n{}",
+                                        tip
+                                    ))
+                                    .clicked()
+                                {
+                                    *want_open_modal = true;
+                                }
+                                if let Some(ts) = checked_utc {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Verified {}",
+                                            format_verified_timestamp_short(*ts, now_local)
+                                        ))
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                    )
+                                    .on_hover_text(tip);
+                                }
+                            }
+                            UpdateUiStatus::Error {
+                                message,
+                                checked_utc,
+                            } => {
+                                let err_text = match checked_utc {
+                                    Some(ts) => format!(
+                                        "Check failed ({}): {}",
+                                        format_verified_timestamp_short(*ts, now_local),
+                                        message
+                                    ),
+                                    None => format!("Check failed: {}", message),
+                                };
+                                ui.label(
+                                    egui::RichText::new(err_text)
+                                        .size(11.5)
+                                        .color(ACCENT_AMBER),
+                                )
+                                .on_hover_text(message);
+                            }
+                        }
+                    });
+
+                    if let Some(skipped) = cfg.updates.skipped_version.clone() {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Skipped version: v{}", skipped))
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
+                            if ui
+                                .small_button("Reset")
+                                .on_hover_text("Show update badge again for this version")
+                                .clicked()
+                            {
+                                cfg.updates.skipped_version = None;
+                                *changed = true;
+                            }
+                        });
                     }
-                });
-            };
+                },
+            );
+        };
 
         let render_companions =
             |ui: &mut egui::Ui,
@@ -2459,18 +2841,35 @@ impl SnapshotApp {
             ui.add_space(7.0);
 
             if wide_mode {
-                let mut state = (&mut cfg, &mut changed, new_watched_proc, status_toast);
+                let mut state = (
+                    &mut cfg,
+                    &mut changed,
+                    new_watched_proc,
+                    &mut startup_toast,
+                    &mut check_updates_now,
+                    &mut open_update_modal_now,
+                );
                 two_col_layout(
                     ui,
                     0.50,
                     10.0,
                     &mut state,
-                    |ui, (cfg, changed, _, toast)| {
+                    |ui, (cfg, changed, _, toast, want_check, want_open)| {
                         render_log_capture(ui, cfg, changed);
                         ui.add_space(7.0);
                         render_startup(ui, cfg, changed, toast);
+                        ui.add_space(7.0);
+                        render_updates(
+                            ui,
+                            cfg,
+                            changed,
+                            &update_status_snap,
+                            cooldown_rem,
+                            want_check,
+                            want_open,
+                        );
                     },
-                    |ui, (cfg, changed, new_proc, _)| {
+                    |ui, (cfg, changed, new_proc, _, _, _)| {
                         render_companions(ui, cfg, new_proc, changed);
                     },
                 );
@@ -2479,7 +2878,17 @@ impl SnapshotApp {
                 ui.add_space(7.0);
                 render_companions(ui, &mut cfg, new_watched_proc, &mut changed);
                 ui.add_space(7.0);
-                render_startup(ui, &mut cfg, &mut changed, status_toast);
+                render_startup(ui, &mut cfg, &mut changed, &mut startup_toast);
+                ui.add_space(7.0);
+                render_updates(
+                    ui,
+                    &mut cfg,
+                    &mut changed,
+                    &update_status_snap,
+                    cooldown_rem,
+                    &mut check_updates_now,
+                    &mut open_update_modal_now,
+                );
             }
         });
 
@@ -2487,6 +2896,15 @@ impl SnapshotApp {
             cfg.first_run_completed = true;
             self.shared.lock().unwrap().config = cfg;
             self.save_config();
+        }
+        if let Some(msg) = startup_toast {
+            self.set_toast(msg);
+        }
+        if open_update_modal_now {
+            self.show_update_modal = true;
+        }
+        if check_updates_now {
+            self.trigger_manual_update_check(&ctx);
         }
     }
 
@@ -3015,13 +3433,13 @@ impl SnapshotApp {
             let out = self.output_root();
             let state = CollectorState::load(&out);
             let rep = apply_retention(&out, &cfg.retention, &state.pinned_sessions);
-            self.status_toast = format!(
+            self.set_toast(format!(
                 "Cleanup complete: {} archived, {} deleted, {} orphan snapshots removed ({:.2} MB reclaimed).",
                 rep.archived_count,
                 rep.deleted_count,
                 rep.orphan_env_deleted,
                 rep.reclaimed_bytes as f64 / (1024.0 * 1024.0)
-            );
+            ));
             self.refresh_sessions();
         }
         if changed {
@@ -3034,6 +3452,10 @@ impl SnapshotApp {
 impl SnapshotApp {
     pub(crate) fn run_logic_step(&mut self, ctx: &egui::Context) {
         let mut show_now = self.show_window_requested.swap(false, Ordering::AcqRel);
+        if show_now && !self.window_visible {
+            self.clear_transient_notices();
+            self.shared.lock().unwrap().hydrate_cached_update_status();
+        }
 
         let want_bundle = {
             let mut st = self.shared.lock().unwrap();
@@ -3044,6 +3466,24 @@ impl SnapshotApp {
         if want_bundle {
             show_now = true;
             self.bundle_latest();
+        }
+
+        let (want_open_update, want_manual_update) = {
+            let mut st = self.shared.lock().unwrap();
+            let o = st.pending_open_update_panel;
+            let m = st.pending_manual_update_check;
+            st.pending_open_update_panel = false;
+            st.pending_manual_update_check = false;
+            (o, m)
+        };
+        if want_open_update {
+            show_now = true;
+            self.show_update_modal = true;
+        }
+        if want_manual_update {
+            show_now = true;
+            self.tab = Tab::Setup;
+            self.trigger_manual_update_check(ctx);
         }
 
         let close_requested = ctx.input(|i| i.viewport().close_requested());
@@ -3088,6 +3528,8 @@ impl SnapshotApp {
                 }),
             };
             if os_restored {
+                self.clear_transient_notices();
+                self.shared.lock().unwrap().hydrate_cached_update_status();
                 self.window_visible = true;
                 self.restore_repaints_remaining = 3;
                 ctx.request_repaint();
@@ -3105,6 +3547,7 @@ impl SnapshotApp {
             self.pending_initial_hide = false;
             self.restore_repaints_remaining = 0;
             self.focus_pending_after_show = false;
+            self.clear_transient_notices();
             let mut st = self.shared.lock().unwrap();
             if matches!(st.collect_popup, CollectPopupState::Finished { .. }) {
                 st.collect_popup = CollectPopupState::Hidden;
@@ -3132,12 +3575,37 @@ impl SnapshotApp {
         self.handle_keyboard_shortcuts(&ctx);
 
         let collecting = self.is_collecting();
+        let now_inst = Instant::now();
+        let (last_seq_now, cooldown_rem_now) = {
+            let st = self.shared.lock().unwrap();
+            (
+                st.last_message_seq,
+                remaining_manual_cooldown_secs(st.last_manual_update_check, now_inst),
+            )
+        };
+        if cooldown_rem_now == 0 {
+            self.update_cooldown_notice = false;
+        }
+        if let Some(ref t) = self.status_toast {
+            if t.msg_seq_at_set != last_seq_now
+                || now_inst.saturating_duration_since(t.set_at) >= t.ttl
+            {
+                self.status_toast = None;
+            }
+        }
         if self.restore_repaints_remaining > 0 {
             self.restore_repaints_remaining -= 1;
             ctx.request_repaint_after(Duration::from_millis(32));
+        } else if collecting {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.update_cooldown_notice && cooldown_rem_now > 0 {
+            ctx.request_repaint_after(Duration::from_millis(1000));
+        } else if let Some(ref t) = self.status_toast {
+            let elapsed = now_inst.saturating_duration_since(t.set_at);
+            let rem_ms = t.ttl.saturating_sub(elapsed).as_millis().clamp(100, 2000) as u64;
+            ctx.request_repaint_after(Duration::from_millis(rem_ms));
         } else {
-            let repaint_ms = if collecting { 100 } else { 2000 };
-            ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+            ctx.request_repaint_after(Duration::from_millis(2000));
         }
 
         egui::Panel::top("top_bar")
@@ -3332,12 +3800,29 @@ impl SnapshotApp {
                     .inner_margin(egui::Margin::symmetric(14, 6)),
             )
             .show(ui, |ui| {
-                let last_msg = self.shared.lock().unwrap().last_message.clone();
-                let display = if !self.status_toast.is_empty() {
-                    &self.status_toast
-                } else {
-                    &last_msg
+                let (last_msg, checked_utc_bar) = {
+                    let st = self.shared.lock().unwrap();
+                    (st.last_message.clone(), st.update_status.checked_utc())
                 };
+                let status_text = if self.update_cooldown_notice && cooldown_rem_now > 0 {
+                    match checked_utc_bar {
+                        Some(ts) => format!(
+                            "Already verified against GitHub at {} — please wait {}s before checking again.",
+                            format_verified_timestamp_short(ts, Local::now()),
+                            cooldown_rem_now
+                        ),
+                        None => format!(
+                            "Already checked for updates recently — please wait {}s before checking again.",
+                            cooldown_rem_now
+                        ),
+                    }
+                } else if let Some(ref t) = self.status_toast {
+                    t.text.clone()
+                } else {
+                    last_msg
+                };
+                let display = status_text.as_str();
+                let active_update = self.active_unskipped_update();
                 hrow_rtl(ui, 18.0, |ui| {
                     ui.label(
                         egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
@@ -3348,6 +3833,29 @@ impl SnapshotApp {
                     .on_hover_text(
                         "Shortcuts: Ctrl+1..4 Tabs | Ctrl+F Filter | Up/Down Select | Enter Open | Ctrl+Shift+C Collect | Ctrl+E Bundle | Ctrl+O Folder | Ctrl+P Pause | Ctrl+R Refresh | Esc Clear/Close",
                     );
+
+                    if let Some(ref rel) = active_update {
+                        let btn = egui::Button::new(
+                            egui::RichText::new(format!("Update v{}", rel.version))
+                                .size(11.0)
+                                .strong()
+                                .color(ACCENT_CYAN),
+                        )
+                        .fill(ACCENT_CYAN_SUBTLE_BG)
+                        .stroke(egui::Stroke::new(1.0_f32, ACCENT_CYAN_SUBTLE_BORDER))
+                        .corner_radius(egui::CornerRadius::same(10));
+                        if ui
+                            .add(btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "Starfield Session Snapshot v{} is available — click to view release notes and download",
+                                rel.version
+                            ))
+                            .clicked()
+                        {
+                            self.show_update_modal = true;
+                        }
+                    }
 
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(
@@ -4045,16 +4553,158 @@ impl SnapshotApp {
                 };
                 match res {
                     Ok(()) => {
-                        self.status_toast = format!("Deleted session {}.", confirm.session_id);
+                        self.set_toast(format!("Deleted session {}.", confirm.session_id));
                     }
                     Err(e) => {
-                        self.status_toast = format!("Delete failed: {}", e);
+                        self.set_toast(format!("Delete failed: {}", e));
                     }
                 }
                 self.delete_confirm = None;
                 self.refresh_sessions();
             } else if cancelled {
                 self.delete_confirm = None;
+            }
+        }
+
+        if self.show_update_modal {
+            let release_opt = match &self.shared.lock().unwrap().update_status {
+                UpdateUiStatus::Available { release: rel, .. } => Some(rel.clone()),
+                _ => None,
+            };
+            if let Some(rel) = release_opt {
+                let mut close_modal = false;
+                let mut skip_version = false;
+                let mut open_url: Option<String> = None;
+
+                render_modal_scrim(&ctx, "update_available_scrim");
+                let modal_w = (ctx.content_rect().width() - 48.0).clamp(360.0, 540.0);
+                let inner_w = modal_w - 28.0;
+                let subtitle = match rel.published_at.as_deref() {
+                    Some(ts) if ts.len() >= 10 => {
+                        format!(
+                            "v{} → v{} · Released {}",
+                            env!("CARGO_PKG_VERSION"),
+                            rel.version,
+                            &ts[..10]
+                        )
+                    }
+                    _ => format!("v{} → v{}", env!("CARGO_PKG_VERSION"), rel.version),
+                };
+
+                egui::Window::new("Update Available")
+                    .id(egui::Id::unique("update_available_modal"))
+                    .order(egui::Order::Foreground)
+                    .fade_in(false)
+                    .title_bar(false)
+                    .collapsible(false)
+                    .resizable(false)
+                    .frame(modal_frame())
+                    .min_width(modal_w)
+                    .max_width(modal_w)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(&ctx, |ui| {
+                        ui.set_width(inner_w);
+                        if modal_header(ui, "Update Available", Some(&subtitle), false) {
+                            close_modal = true;
+                        }
+
+                        let notes_text = if rel.body.trim().is_empty() {
+                            "No release notes were included with this release. Click View on GitHub for details."
+                        } else {
+                            rel.body.as_str()
+                        };
+
+                        egui::Frame::NONE
+                            .fill(BG_INPUT)
+                            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .id_salt("update_notes_scroll")
+                                    .max_height(240.0)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(notes_text)
+                                                    .size(12.0)
+                                                    .color(TEXT_SECONDARY),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            });
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        hrow_rtl(ui, 28.0, |ui| {
+                            let dl_url = rel
+                                .download_url
+                                .clone()
+                                .unwrap_or_else(|| rel.html_url.clone());
+                            let dl_label = if rel.download_url.is_some() {
+                                sf_snapshot_core::updater::platform_download_label()
+                            } else {
+                                "Open Release Page"
+                            };
+                            if primary_button(ui, dl_label)
+                                .on_hover_text(format!("Open {} in your default browser", dl_url))
+                                .clicked()
+                            {
+                                open_url = Some(dl_url);
+                                close_modal = true;
+                            }
+                            if ui
+                                .button("View on GitHub")
+                                .on_hover_text(format!("Open {}", rel.html_url))
+                                .clicked()
+                            {
+                                open_url = Some(rel.html_url.clone());
+                            }
+                            if ui
+                                .button("Skip This Version")
+                                .on_hover_text(format!(
+                                    "Hide the update badge for v{} until a newer release ships",
+                                    rel.version
+                                ))
+                                .clicked()
+                            {
+                                skip_version = true;
+                                close_modal = true;
+                            }
+                            if ui
+                                .button("Later")
+                                .on_hover_text("Close this window (Esc)")
+                                .clicked()
+                            {
+                                close_modal = true;
+                            }
+                        });
+                    });
+
+                if let Some(url) = open_url {
+                    let _ = open::that(&url);
+                    self.set_toast(format!(
+                        "Opened release download in browser (v{}).",
+                        rel.version
+                    ));
+                }
+                if skip_version {
+                    self.shared.lock().unwrap().config.updates.skipped_version =
+                        Some(rel.version.clone());
+                    self.save_config();
+                    self.set_toast(format!(
+                        "Skipped v{} — you can reset this anytime in Setup & Paths > Updates.",
+                        rel.version
+                    ));
+                }
+                if close_modal {
+                    self.show_update_modal = false;
+                }
+            } else {
+                self.show_update_modal = false;
             }
         }
     }
@@ -4198,6 +4848,44 @@ mod hidden_tray_tests {
             Duration::MAX,
             "settled hidden fast path must not schedule periodic background repaints"
         );
+
+        // Even when an update becomes available while minimized to tray, the hidden fast path
+        // must remain zero-shape and keep repaint_delay == Duration::MAX (0% idle CPU).
+        shared.lock().unwrap().update_status = UpdateUiStatus::Available {
+            release: sf_snapshot_core::updater::ReleaseInfo {
+                version: "9.9.9".to_string(),
+                tag_name: "v9.9.9".to_string(),
+                name: "v9.9.9".to_string(),
+                html_url: "https://github.com/RealFearTheReaper/Starfield-Session-Snapshot/releases/tag/v9.9.9".to_string(),
+                download_url: None,
+                asset_name: None,
+                published_at: Some("2026-12-18T00:00:00Z".to_string()),
+                body: "Test release notes".to_string(),
+            },
+            checked_utc: Some(Utc::now()),
+            from_cache: false,
+        };
+        let hidden_upd_input = test_raw_input(4);
+        let _ = ctx.run_logic(&hidden_upd_input, |ctx| {
+            app.run_logic_step(ctx);
+        });
+        let hidden_upd_out = ctx.run_ui(hidden_upd_input, |ui| {
+            app.render_ui(ui);
+        });
+        assert!(
+            hidden_upd_out.shapes.is_empty(),
+            "hidden fast path with available update must still render zero shapes"
+        );
+        assert_eq!(
+            hidden_upd_out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.repaint_delay)
+                .unwrap_or(Duration::MAX),
+            Duration::MAX,
+            "hidden fast path with available update must preserve Duration::MAX idle"
+        );
+        hidden_upd_out.drop_without_applying_deltas();
 
         // Flip window visible via tray wakeup atomic: run_logic_step restores visibility
         // and emits Visible(true) + Minimized(false) + Focus, then run_ui renders panels,
@@ -4515,6 +5203,181 @@ mod hidden_tray_tests {
         assert!(
             app.sessions[0].pinned,
             "Pin click must not be swallowed by the parent session card"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(ts) => out.push(ts.galley.text().to_string()),
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_shape_texts(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn all_rendered_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        let mut texts = Vec::new();
+        for cs in shapes {
+            collect_shape_texts(&cs.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn test_tall_raw_input(frame_idx: u32) -> egui::RawInput {
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 1400.0));
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            time: Some(f64::from(frame_idx) * 0.1),
+            focused: true,
+            ..Default::default()
+        };
+        let vp = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        vp.native_pixels_per_point = Some(1.0);
+        vp.inner_rect = Some(screen_rect);
+        input
+    }
+
+    /// Runs a single headless frame and immediately disarms `FullOutput`'s debug `Drop` guard
+    /// (`drop_without_applying_deltas`) BEFORE returning to callers, so any subsequent `assert!`
+    /// failure unwinds cleanly instead of double-panicking (`0xc0000409`) during unwind.
+    fn run_test_frame(
+        ctx: &egui::Context,
+        app: &mut SnapshotApp,
+        input: egui::RawInput,
+    ) -> (Vec<String>, Duration, usize) {
+        let out = ctx.run_ui(input, |ui| {
+            app.run_logic_step(ui.ctx());
+            app.render_ui(ui);
+        });
+        let texts = all_rendered_texts(&out.shapes);
+        let shape_count = out.shapes.len();
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        out.drop_without_applying_deltas();
+        (texts, delay, shape_count)
+    }
+
+    #[test]
+    fn test_update_card_shows_verified_info_and_tray_reopen_clears_stale_cooldown_toast() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sf_snapshot_update_truthfulness_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let cfg_path = tmp_dir.join("config.toml");
+        let cache_path = sf_snapshot_core::updater::UpdateCacheState::cache_path_for_config(&cfg_path);
+        let checked_utc = Utc::now();
+        let cur_ver = env!("CARGO_PKG_VERSION").to_string();
+        let cache = sf_snapshot_core::updater::UpdateCacheState {
+            etag: Some("W/\"verified-etag\"".to_string()),
+            last_checked_utc: Some(checked_utc),
+            latest_release: Some(sf_snapshot_core::updater::ReleaseInfo {
+                version: cur_ver.clone(),
+                tag_name: format!("v{}", cur_ver),
+                name: format!("v{}", cur_ver),
+                html_url: format!(
+                    "https://github.com/RealFearTheReaper/Starfield-Session-Snapshot/releases/tag/v{}",
+                    cur_ver
+                ),
+                download_url: None,
+                asset_name: None,
+                published_at: Some("2026-12-20T00:00:00Z".to_string()),
+                body: "Verified release".to_string(),
+            }),
+        };
+        cache.save(&cache_path).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.paths.output_root = Some(tmp_dir.clone());
+        let shared = Arc::new(Mutex::new(SharedWatcherState::new(cfg, cfg_path)));
+        let ctx = egui::Context::default();
+        let mut app = SnapshotApp::new(
+            ctx.clone(),
+            Arc::clone(&shared),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            true,
+        );
+        app.tab = Tab::Setup;
+
+        // 1. Startup cache hydration immediately renders verified timestamp in Setup & Paths > UPDATES
+        let (texts0, _, count0) = run_test_frame(&ctx, &mut app, test_tall_raw_input(0));
+        assert!(count0 > 0);
+        assert!(
+            texts0.iter().any(|t| t.contains("Up to date") && t.contains("Verified ")),
+            "UPDATES card must display verified timestamp from update_state.json, got: {:?}",
+            texts0
+        );
+
+        // 2. Background push_log automatically supersedes an in-flight "Checking..." toast
+        app.set_toast_with_ttl("Checking GitHub Releases for updates…", IN_FLIGHT_TOAST_TTL);
+        shared
+            .lock()
+            .unwrap()
+            .push_log("Update check: up to date (verified live).");
+        let (texts1, _, _) = run_test_frame(&ctx, &mut app, test_tall_raw_input(1));
+        assert!(
+            !texts1.iter().any(|t| t.contains("Checking GitHub Releases for updates")),
+            "in-flight toast must clear once background push_log completes"
+        );
+        assert!(
+            texts1.iter().any(|t| t.contains("Update check: up to date (verified live).")),
+            "status bar must display latest verified background log message"
+        );
+
+        // 3. Second click within 60s shows live cooldown wait notice, and hiding + reopening via tray
+        //    clears the stale warning while preserving verified info and Duration::MAX hidden idle.
+        shared.lock().unwrap().last_manual_update_check =
+            Some(Instant::now() - Duration::from_secs(4));
+        app.trigger_manual_update_check(&ctx);
+        assert!(app.update_cooldown_notice);
+
+        let (texts2, delay2, _) = run_test_frame(&ctx, &mut app, test_tall_raw_input(2));
+        assert!(
+            texts2.iter().any(|t| t.contains("please wait ") && t.contains("before checking again")),
+            "status bar should display live cooldown wait notice while open"
+        );
+        assert_eq!(
+            delay2,
+            Duration::from_millis(1000),
+            "visible window during active cooldown notice should tick at 1 Hz"
+        );
+
+        // Hide to tray (as on window X close) -> verify 0% CPU Duration::MAX while hidden
+        app.window_visible = false;
+        app.restore_repaints_remaining = 0;
+        let (_, hidden_delay, hidden_count) = run_test_frame(&ctx, &mut app, test_tall_raw_input(3));
+        assert_eq!(hidden_count, 0);
+        assert_eq!(
+            hidden_delay,
+            Duration::MAX,
+            "hidden window during cooldown must still remain at Duration::MAX idle"
+        );
+
+        // Reopen via tray Open Sessions & Settings -> stale cooldown notice must be cleared!
+        app.show_window_requested.store(true, Ordering::Release);
+        let (texts4, _, _) = run_test_frame(&ctx, &mut app, test_tall_raw_input(4));
+        assert!(app.window_visible);
+        assert!(!app.update_cooldown_notice);
+        assert!(
+            !texts4.iter().any(|t| t.contains("please wait ")),
+            "reopening from tray must not show stale frozen cooldown toast, got: {:?}",
+            texts4
+        );
+        assert!(
+            texts4.iter().any(|t| t.contains("Up to date") && t.contains("Verified ")),
+            "reopening from tray must still display verified update status"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

@@ -293,6 +293,22 @@ fn main() {
         native_options,
         Box::new(move |cc| {
             let _ = app_gui_ctx.set(cc.egui_ctx.clone());
+            let upd_shared = Arc::clone(&app_shared);
+            let upd_shutdown = Arc::clone(&app_shutdown);
+            let upd_ctx = cc.egui_ctx.clone();
+            watcher::spawn_update_check_thread(
+                upd_shared,
+                upd_shutdown,
+                12,
+                false,
+                Some(Arc::new(move |should_wake| {
+                    // Wake the UI once only when an update was found or a live 24h network
+                    // check just completed; cached startup checks stay zero-wakeup (Duration::MAX).
+                    if should_wake {
+                        upd_ctx.request_repaint();
+                    }
+                })),
+            );
             Ok(Box::new(gui::SnapshotApp::new(
                 cc.egui_ctx.clone(),
                 app_shared,

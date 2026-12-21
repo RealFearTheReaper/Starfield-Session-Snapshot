@@ -9,6 +9,7 @@ pub struct TrayMenuIds {
     pub id_open_gui: MenuId,
     pub id_open_folder: MenuId,
     pub id_toggle_pause: MenuId,
+    pub id_update: MenuId,
     pub id_quit: MenuId,
 }
 
@@ -24,6 +25,8 @@ impl TrayMenuIds {
             Some(TrayAction::OpenFolder)
         } else if *id == self.id_toggle_pause {
             Some(TrayAction::TogglePause)
+        } else if *id == self.id_update {
+            Some(TrayAction::UpdateAction)
         } else if *id == self.id_quit {
             Some(TrayAction::Quit)
         } else {
@@ -36,6 +39,7 @@ impl TrayMenuIds {
 pub struct TrayStatusCache {
     last_status_text: String,
     last_paused: Option<bool>,
+    last_update_label: String,
 }
 
 impl TrayStatusCache {
@@ -43,8 +47,13 @@ impl TrayStatusCache {
         Self::default()
     }
 
-    /// Returns `(status_changed, paused_changed)` and updates cached state.
-    pub fn diff_and_update(&mut self, status_text: &str, is_paused: bool) -> (bool, bool) {
+    /// Returns `(status_changed, paused_changed, update_changed)` and updates cached state.
+    pub fn diff_and_update(
+        &mut self,
+        status_text: &str,
+        is_paused: bool,
+        update_label: &str,
+    ) -> (bool, bool, bool) {
         let status_changed = self.last_status_text != status_text;
         if status_changed {
             self.last_status_text.clear();
@@ -54,7 +63,12 @@ impl TrayStatusCache {
         if paused_changed {
             self.last_paused = Some(is_paused);
         }
-        (status_changed, paused_changed)
+        let update_changed = self.last_update_label != update_label;
+        if update_changed {
+            self.last_update_label.clear();
+            self.last_update_label.push_str(update_label);
+        }
+        (status_changed, paused_changed, update_changed)
     }
 }
 
@@ -62,6 +76,7 @@ pub struct TrayController {
     _tray: TrayIcon,
     status_item: MenuItem,
     pause_item: MenuItem,
+    update_item: MenuItem,
     status_cache: Mutex<TrayStatusCache>,
     pub ids: TrayMenuIds,
 }
@@ -73,6 +88,7 @@ pub enum TrayAction {
     OpenGui,
     OpenFolder,
     TogglePause,
+    UpdateAction,
     Quit,
 }
 
@@ -158,6 +174,7 @@ impl TrayController {
         let open_gui_item = MenuItem::new(open_gui_label, true, None);
         let open_folder_item = MenuItem::new("Open Snapshots Folder", true, None);
         let pause_item = MenuItem::new("Pause Watcher", true, None);
+        let update_item = MenuItem::new("Check for Updates", true, None);
         let quit_item = MenuItem::new("Quit", true, None);
 
         let ids = TrayMenuIds {
@@ -166,6 +183,7 @@ impl TrayController {
             id_open_gui: open_gui_item.id().clone(),
             id_open_folder: open_folder_item.id().clone(),
             id_toggle_pause: pause_item.id().clone(),
+            id_update: update_item.id().clone(),
             id_quit: quit_item.id().clone(),
         };
 
@@ -177,6 +195,7 @@ impl TrayController {
         let _ = menu.append(&open_gui_item);
         let _ = menu.append(&open_folder_item);
         let _ = menu.append(&pause_item);
+        let _ = menu.append(&update_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&quit_item);
 
@@ -191,23 +210,27 @@ impl TrayController {
             _tray: tray,
             status_item,
             pause_item,
+            update_item,
             status_cache: Mutex::new(TrayStatusCache::new()),
             ids,
         })
     }
 
-    pub fn update_status(&self, status_text: &str, is_paused: bool) {
-        let (status_changed, paused_changed) = self
+    pub fn update_status(&self, status_text: &str, is_paused: bool, update_label: &str) {
+        let (status_changed, paused_changed, update_changed) = self
             .status_cache
             .lock()
             .unwrap()
-            .diff_and_update(status_text, is_paused);
+            .diff_and_update(status_text, is_paused, update_label);
         if status_changed {
             self.status_item.set_text(format!("Status: {}", status_text));
         }
         if paused_changed {
             self.pause_item
                 .set_text(if is_paused { "Resume Watcher" } else { "Pause Watcher" });
+        }
+        if update_changed {
+            self.update_item.set_text(update_label);
         }
     }
 
@@ -228,26 +251,43 @@ mod tests {
     fn test_tray_status_cache_deduplicates_unchanged_updates() {
         let mut cache = TrayStatusCache::new();
 
-        // First call updates both status and pause state
+        // First call updates status, pause, and update label
         assert_eq!(
-            cache.diff_and_update("Idle (Watching for Starfield)", false),
-            (true, true)
+            cache.diff_and_update("Idle (Watching for Starfield)", false, "Check for Updates"),
+            (true, true, true)
         );
         // Repeated identical state triggers zero updates
         assert_eq!(
-            cache.diff_and_update("Idle (Watching for Starfield)", false),
-            (false, false)
+            cache.diff_and_update("Idle (Watching for Starfield)", false, "Check for Updates"),
+            (false, false, false)
         );
         // Status-only change updates only status
-        assert_eq!(cache.diff_and_update("Collecting Snapshot...", false), (true, false));
-        assert_eq!(cache.diff_and_update("Collecting Snapshot...", false), (false, false));
-        // Pause-only change updates only pause item
-        assert_eq!(cache.diff_and_update("Collecting Snapshot...", true), (false, true));
-        assert_eq!(cache.diff_and_update("Collecting Snapshot...", true), (false, false));
-        // Simultaneous change updates both
         assert_eq!(
-            cache.diff_and_update("Idle (Watching for Starfield)", false),
-            (true, true)
+            cache.diff_and_update("Collecting Snapshot...", false, "Check for Updates"),
+            (true, false, false)
+        );
+        assert_eq!(
+            cache.diff_and_update("Collecting Snapshot...", false, "Check for Updates"),
+            (false, false, false)
+        );
+        // Pause-only change updates only pause item
+        assert_eq!(
+            cache.diff_and_update("Collecting Snapshot...", true, "Check for Updates"),
+            (false, true, false)
+        );
+        // Update-only change updates only update item
+        assert_eq!(
+            cache.diff_and_update("Collecting Snapshot...", true, "Update Available (v0.2.4)..."),
+            (false, false, true)
+        );
+        assert_eq!(
+            cache.diff_and_update("Collecting Snapshot...", true, "Update Available (v0.2.4)..."),
+            (false, false, false)
+        );
+        // Simultaneous change updates all changed items
+        assert_eq!(
+            cache.diff_and_update("Idle (Watching for Starfield)", false, "Check for Updates"),
+            (true, true, true)
         );
     }
 }

@@ -2,6 +2,15 @@
 
 All notable changes to Starfield Session Snapshot are documented in this file.
 
+## [v0.3.0] - 2026-12-20
+
+### Added
+- **Quiet GitHub Releases Update Checker (`sf-snapshot-core`, `sf-snapshot`):** Added an opt-out 24-hour startup and manual update checker using synchronous `ureq` (`rustls` + `gzip`) with persistent `If-None-Match` ETag caching (`update_state.json`), a zero-rate-limit `HEAD /releases/latest` redirect fallback on HTTP `403`/`429`, pure-Rust SemVer comparison, OS release-archive matching, and zero telemetry.
+- **Low-Noise Update UX & Verified Timestamp Provenance (`sf-snapshot`):** Added an **UPDATES** card in **Setup & Paths** (startup opt-out toggle, manual **Check for Updates Now** with a live 60-second anti-spam countdown, `Up to date` verified local/UTC timestamp badge, and skipped-version reset), a status-bar `Update vX.Y.Z` pill, a dismissible **Update Available** release-notes modal with direct browser download and **Skip This Version**, and a diff-cached tray menu action while preserving `0%` CPU minimized tray idle (`Duration::MAX`).
+
+### Fixed
+- **Ephemeral Status-Bar Toast & Tray Restore State Hygiene (`sf-snapshot`):** Replaced the static `status_toast` string with a TTL- and sequence-tracked `StatusToast` so background completions (`push_log`), cooldown expirations, and close-to-tray / tray-restore cycles clear transient banners cleanly instead of shadowing live status messages.
+
 ## [v0.2.3] - 2026-12-17
 
 ### Fixed

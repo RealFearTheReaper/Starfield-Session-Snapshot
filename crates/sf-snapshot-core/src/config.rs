@@ -186,6 +186,24 @@ impl Default for RetentionConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Automatically check GitHub Releases once every 24 hours on startup (read-only, no telemetry).
+    pub check_on_startup: bool,
+    /// Optional release version (e.g. "0.2.4") dismissed via "Skip This Version".
+    pub skipped_version: Option<String>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            check_on_startup: true,
+            skipped_version: None,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -204,6 +222,7 @@ pub struct AppConfig {
     pub export: ExportConfig,
     pub media: MediaConfig,
     pub retention: RetentionConfig,
+    pub updates: UpdateConfig,
 }
 
 impl Default for AppConfig {
@@ -219,6 +238,7 @@ impl Default for AppConfig {
             export: ExportConfig::default(),
             media: MediaConfig::default(),
             retention: RetentionConfig::default(),
+            updates: UpdateConfig::default(),
         }
     }
 }
